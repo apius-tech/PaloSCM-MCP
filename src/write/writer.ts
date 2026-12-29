@@ -48,9 +48,14 @@ export class ScmWriter {
     await this.send("POST", `${itemPath("security-rule", id)}:move`, { ...placement, rulebase });
   }
 
+  /** The service account, whose changes a push covers. */
+  account(): Promise<string> {
+    return this.transport.account();
+  }
+
   /** Pushes only changes made by this service account; without `admin` SCM would push everyone's. */
   async push(folders: string[], description: string): Promise<Item> {
-    const admin = [await this.transport.account()];
+    const admin = [await this.account()];
     return (await this.send("POST", "/config/operations/v1/config-versions/candidate:push", { folders, description, admin })) as Item;
   }
 }

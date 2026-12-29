@@ -224,7 +224,7 @@ describe("confirmation", () => {
   it("quotes free text", async () => {
     const { call } = await connect(YES);
     const text = "x | No firewalls in HQ-FW";
-    expect((await call("plan_push", { folders: ["HQ-FW"], description: text })).json.warnings).toContain(`Push description: ${JSON.stringify(text)}`);
+    expect((await call("plan_push", { folders: ["HQ-FW"], description: text })).json.changes).toContain(`Push description: ${JSON.stringify(text)}`);
   });
 
   it("refuses a change nobody could review", () => {
@@ -346,7 +346,7 @@ describe("push confirmation is complete", () => {
     const { call, planAndApply, writes } = await connect(YES);
     const { plan_id } = (await call("plan_push", push)).json;
     await planAndApply("plan_address", update);
-    expect((await call("apply_plan", { plan_id })).text).toContain("Other changes were made");
+    expect((await call("apply_plan", { plan_id })).text).toContain("no longer the one the user approved");
     expect(writes.map((write) => write.method)).toEqual(["PUT"]);
   });
 
@@ -360,17 +360,99 @@ describe("push confirmation is complete", () => {
     });
     expect((await setup.call("apply_plan", { plan_id })).text).toContain("could not be read back");
     setup.faults.length = 0;
-    expect((await setup.call("plan_push", push)).json.changes).toEqual(["Update address \"web\" in HQ-FW"]);
+    expect((await setup.call("plan_push", push)).json.changes[0]).toBe("Update address \"web\" in HQ-FW");
   });
 
   it.each([
-    [503, [expect.stringContaining("outcome unknown")]],
-    [400, [expect.stringContaining("No changes")]],
+    [503, "outcome unknown"],
+    [400, "No changes"],
   ])("after HTTP %i lists %j", async (status, expected) => {
     const setup = await connect(YES);
     setup.faults.push((method) => (method === "PUT" ? new Response("{}", { status }) : undefined));
     expect((await setup.planAndApply("plan_address", update)).failed).toBe(true);
-    expect((await setup.call("plan_push", push)).json.changes).toEqual(expected);
+    expect((await setup.call("plan_push", push)).json.changes[0]).toContain(expected);
+  });
+});
+
+describe("pending changes from SCM", () => {
+  const VERSIONS = "/config/operations/v1/config-versions";
+  const PANEL = "/api/sase/config/v1.0/audit/config-versions";
+  const latest = { id: 170, date: "2026-01-01", admin: "someone@example.com", description: "x" };
+  const entry = (objectname: string, loc = "HQ-FW", admin = "svc@1.iam", operations = "create") => ({ admin, loc, operations, objecttype: "address", objectname });
+  const push = { folders: ["HQ-FW"], description: "CHG-1 test" };
+
+  /** Only panel host 3 belongs to this tenant. `answer` is what it says about pending changes. */
+  async function withPanel(state: { answer: unknown }) {
+    const setup = await connect(YES);
+    const scm = globalThis.fetch;
+    const reply = (body: unknown) => new Response(JSON.stringify(body));
+    const hosts = new Set<string>();
+    vi.stubGlobal("fetch", async (input: URL | string, init: RequestInit) => {
+      const url = new URL(String(input));
+      if (url.pathname === VERSIONS) return reply({ data: [latest] });
+      if (!url.pathname.startsWith(PANEL)) return scm(input, init);
+      hosts.add(url.host);
+      expect(init.method).toBe("GET");
+      const ours = url.host === "paas-3.prod.de.panorama.paloaltonetworks.com";
+      if (url.pathname === PANEL) return reply([ours ? latest : { ...latest, description: "other tenant" }]);
+      expect(ours && url.searchParams.get("from")).toBe("170");
+      return reply(state.answer);
+    });
+    return { ...setup, hosts };
+  }
+  const success = (result: unknown) => ({ result: { "@status": "success", result } });
+
+  it("shows what the push sends, including changes from earlier sessions, and nothing irrelevant", async () => {
+    const state = {
+      answer: success({
+        entry: [entry("old"), entry("lab", "Lab"), entry("up", "All"), entry("snip", "a-snippet"), entry("local", "111"), entry("theirs", "HQ-FW", "someone@example.com")],
+      }),
+    };
+    const { call, db } = await withPanel(state);
+    db["/config/setup/v1/folders"].push({ name: "Lab", type: "container", parent: "All" });
+    const { changes, warnings } = (await call("plan_push", push)).json;
+    expect(changes).toEqual([
+      'Sends 2 changes: create address "old" in HQ-FW',
+      'create address "local" in 111',
+      "Stays pending: 1 by other accounts",
+      'Push description: "CHG-1 test"',
+    ]);
+    expect(warnings).toEqual(["CHANGES LIVE TRAFFIC", 'May be pushed too: create address "up" in All', 'May be pushed too: create address "snip" in a-snippet']);
+  });
+
+  it("fits a one-change push on at most two pages and pushes only the approved list", async () => {
+    const state: { answer: unknown } = { answer: success({ entry: entry("web") }) };
+    const { planAndApply, call, prompts, writes } = await withPanel(state);
+    expect((await planAndApply("plan_push", push)).failed).toBe(false);
+    expect(prompts.length).toBeLessThanOrEqual(2);
+    const { plan_id } = (await call("plan_push", push)).json;
+    state.answer = success({ entry: [entry("web"), entry("late")] });
+    expect((await call("apply_plan", { plan_id })).text).toContain("no longer the one the user approved");
+    const again = (await call("plan_push", push)).json.plan_id;
+    state.answer = { error: "gone" };
+    expect((await call("apply_plan", { plan_id: again })).text).toContain("no longer the one the user approved");
+    expect(writes).toHaveLength(1);
+  });
+
+  it("reports an empty list only when SCM says so", async () => {
+    const { call } = await withPanel({ answer: success("No changes found") });
+    expect((await call("list_pending_changes", {})).json).toEqual({ total: 0, items: [] });
+    expect((await call("plan_push", push)).json.changes[0]).toContain("Sends no changes");
+  });
+
+  it.each([null, {}, success(null), success({}), success({ entry: [] }), success({ entry: [{ admin: "a" }] }), { result: { "@status": "error", result: "No changes found" } }])(
+    "treats %j as unknown and says so",
+    async (answer) => {
+      const { call } = await withPanel({ answer });
+      expect((await call("list_pending_changes", {})).text).toContain("Pending changes are unknown");
+      expect((await call("plan_push", push)).json.warnings.join()).toContain("FULL LIST UNKNOWN");
+    },
+  );
+
+  it("sends the token only to SCM's own hosts", async () => {
+    const { call, hosts } = await withPanel({ answer: success("No changes found") });
+    await call("list_pending_changes", {});
+    for (const host of hosts) expect(host).toMatch(/^paas-\d+\.prod\.de\.panorama\.paloaltonetworks\.com$/);
   });
 });
 
@@ -466,10 +548,10 @@ describe("push tracking", () => {
     const { call, planAndApply, db } = await connect(YES);
     db["/config/setup/v1/folders"].push({ name: "Lab", type: "container", parent: "All" });
     await planAndApply("plan_address", update);
-    expect((await call("plan_push", push("All"))).json.changes).toEqual([expect.stringContaining('Update address "web"')]);
-    expect((await call("plan_push", push("Lab"))).json.warnings.at(-1)).toContain("not in the chosen folders");
+    expect((await call("plan_push", push("All"))).json.changes[0]).toContain('Update address "web"');
+    expect(JSON.stringify((await call("plan_push", push("Lab"))).json)).not.toContain("web");
     await planAndApply("plan_address", { ...update, name: "shared", folder: "All" });
-    expect((await call("plan_push", push("HQ-FW"))).json.warnings.at(-1)).toContain("may be pushed too");
+    expect((await call("plan_push", push("HQ-FW"))).json.warnings.at(-1)).toContain("May be pushed too");
   });
 });
 

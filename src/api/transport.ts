@@ -6,7 +6,16 @@ export const HOSTS = {
   strata: "https://api.strata.paloaltonetworks.com",
   sase: "https://api.sase.paloaltonetworks.com",
 } as const;
-export type Host = keyof typeof HOSTS;
+/** One of the numbered hosts behind the SCM web panel, e.g. "panel-3.de". See pending.ts. */
+export type PanelHost = `panel-${number}.${string}`;
+export type Host = keyof typeof HOSTS | PanelHost;
+
+function origin(host: Host): string {
+  if (Object.hasOwn(HOSTS, host)) return HOSTS[host as keyof typeof HOSTS];
+  const [, number, region] = /^panel-(\d{1,2})\.([a-z][a-z-]{0,30})$/.exec(host) ?? [];
+  if (!region) throw new Error(`Unknown API host: ${host}`);
+  return `https://paas-${number}.prod.${region}.panorama.paloaltonetworks.com`;
+}
 
 export type Query = Record<string, string | number | undefined>;
 export type Item = Record<string, unknown>;
@@ -14,11 +23,14 @@ export type Item = Record<string, unknown>;
 export interface Options {
   host?: Host;
   headers?: Record<string, string>;
+  timeoutMs?: number;
+  /** Set to false to fail on the first network error or 5xx. */
+  retry?: boolean;
 }
 
 const TIMEOUT_MS = 30_000;
 const RETRYABLE = new Set([429, 502, 503, 504]);
-const SAFE_PATH = /^(\/[A-Za-z0-9_-]+)+(:[a-z]+)?$/;
+const SAFE_PATH = /^(\/(v\d+\.\d+|[A-Za-z0-9_-]+))+(:[a-z]+)?$/;
 
 export type Method = "GET" | "POST" | "PUT" | "DELETE";
 
@@ -107,11 +119,12 @@ export class Transport {
     { query = {}, body: payload, mutates = false, ...options }: Options & { query?: Query; body?: string; mutates?: boolean } = {},
   ): Promise<unknown> {
     if (!SAFE_PATH.test(path)) throw new Error(`Refused unsafe API path: ${path}`);
-    const url = new URL(HOSTS[options.host ?? "strata"] + path);
+    const url = new URL(origin(options.host ?? "strata") + path);
     for (const [key, value] of Object.entries(query)) {
       if (value !== undefined) url.searchParams.set(key, String(value));
     }
 
+    const lastAttempt = options.retry === false ? 0 : 2;
     let reauthenticated = false;
     for (let attempt = 0; ; attempt++) {
       const token = await this.accessToken();
@@ -121,7 +134,7 @@ export class Transport {
         response = await fetch(url, {
           method,
           redirect: "error",
-          signal: AbortSignal.timeout(TIMEOUT_MS),
+          signal: AbortSignal.timeout(options.timeoutMs ?? TIMEOUT_MS),
           headers: {
             ...options.headers,
             Authorization: `Bearer ${token}`,
@@ -135,7 +148,7 @@ export class Transport {
         if (mutates) {
           throw new Error("The connection failed while changing SCM, so the change may or may not have been made. Check the current state before trying again.");
         }
-        if (attempt >= 2) throw new Error(`SCM API unreachable: ${error instanceof Error ? error.message : error}`);
+        if (attempt >= lastAttempt) throw new Error(`SCM API unreachable: ${error instanceof Error ? error.message : error}`);
         await this.backoff(attempt);
         continue;
       }
@@ -146,7 +159,7 @@ export class Transport {
         continue;
       }
       const repeatable = mutates ? response.status === 429 : RETRYABLE.has(response.status);
-      if (!repeatable || attempt >= 2) throw new ApiError(response.status, errorText(response.status, body));
+      if (!repeatable || attempt >= lastAttempt) throw new ApiError(response.status, errorText(response.status, body));
       await this.backoff(attempt);
     }
   }

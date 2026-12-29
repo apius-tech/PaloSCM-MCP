@@ -11,7 +11,7 @@ Changes land in the **candidate** configuration. Only a push affects traffic.
 2. **Folder.** A change in a parent folder (`All`, `ngfw-shared`) reaches every firewall below it. Say so plainly.
 3. **Plan.** Call a `plan_*` tool. It changes nothing. Show the user the changes, the firewalls affected and the warnings.
 4. **Apply.** `apply_plan` opens a dialog in which the user sees the exact change. If they decline, don't retry and don't look for another way (script, API, other account).
-5. **Push separately.** Use `plan_push` only when the user asks for it. Put the ticket number in the description; ask if you don't know it.
+5. **Push separately.** Use `plan_push` only when the user asks for it. Put the ticket number in the description; ask if you don't know it. If the plan says the full list is unknown, have the user check it in SCM first.
 6. **Verify.** After a push follow `get_job` to the end, check child jobs in `list_jobs`, and compare `get_running_versions`.
 
 If the connection breaks during a change, read the current state first: the change may have been made. If there are no `plan_*` tools, the server is read-only. Tell the user and don't work around it.

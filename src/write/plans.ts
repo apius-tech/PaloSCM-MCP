@@ -101,6 +101,11 @@ export class Plans {
     private readonly writer: ScmWriter,
   ) {}
 
+  /** The account whose changes a push covers. */
+  account(): Promise<string> {
+    return this.writer.account();
+  }
+
   unpushed(): readonly Change[] {
     return [...this.changes];
   }

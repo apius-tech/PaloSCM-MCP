@@ -30,6 +30,10 @@ export class Locations {
     return this.cache;
   }
 
+  async isKnown(folder: string): Promise<boolean> {
+    return (await this.load()).folders.some(({ name }) => name === folder);
+  }
+
   /** The folder and everything below it. */
   async subtree(folder: string): Promise<Set<string>> {
     const { folders } = await this.load();

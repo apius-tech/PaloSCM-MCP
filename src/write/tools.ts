@@ -42,7 +42,7 @@ const isLiteral = (value: string) => parseAddress(value) !== undefined;
 const defined = (item: Item): Item => Object.fromEntries(Object.entries(item).filter(([, value]) => value !== undefined));
 
 export function registerWriteTools(context: Context, plans: Plans): void {
-  const { client, locations } = context;
+  const { client, locations, pending } = context;
 
   const planTool = <Shape extends z.ZodRawShape>(
     toolName: string,
@@ -429,6 +429,58 @@ export function registerWriteTools(context: Context, plans: Plans): void {
     },
   );
 
+  type Relation = (changed: string) => Promise<"included" | "above" | "outside">;
+  const unconfirmed = ({ title, job }: Change) => `${title} (push job ${job} started earlier, success not confirmed)`;
+
+  /** What a push will send according to SCM itself, or undefined when SCM doesn't say. */
+  const fromScm = async (relation: Relation, session: readonly Change[]) => {
+    let all;
+    try {
+      all = await pending.list();
+    } catch {
+      return undefined;
+    }
+    const account = await plans.account();
+    const changes: string[] = [];
+    const notes: string[] = [];
+    let others = 0;
+    for (const { account: author, location, operation, type, name: changed } of all) {
+      const inFolder = await relation(location);
+      // Snippets and global settings aren't in the folder tree, so it's unclear which firewalls they reach.
+      const unclear = inFolder === "above" || (inFolder === "outside" && !(await locations.isKnown(location)));
+      if (inFolder === "outside" && !unclear) continue;
+      if (!author.toLowerCase().includes(account.toLowerCase())) {
+        others++;
+        continue;
+      }
+      const line = `${operation} ${type} ${JSON.stringify(changed)} in ${location}`;
+      if (unclear) notes.push(`May be pushed too: ${line}`);
+      else changes.push(line);
+    }
+    for (const change of session) if (change.job && (await relation(change.folder)) === "included") notes.push(unconfirmed(change));
+    return {
+      changes: [
+        changes.length ? `Sends ${changes.length === 1 ? "1 change" : `${changes.length} changes`}: ${changes[0]}` : "Sends no changes: nothing of this account is pending here",
+        ...changes.slice(1),
+        ...(others ? [`Stays pending: ${others} by other accounts`] : []),
+      ],
+      notes,
+    };
+  };
+
+  /** Fallback: only what this process changed itself. */
+  const fromSession = async (relation: Relation, session: readonly Change[]) => {
+    const changes: string[] = [];
+    const notes = ["FULL LIST UNKNOWN. Check it in SCM: Configuration > Operations > Config Version Snapshots", "Older unpushed changes of this account are pushed too"];
+    for (const change of session) {
+      const label = change.job ? unconfirmed(change) : change.title;
+      const where = await relation(change.folder);
+      if (where === "included") changes.push(label);
+      if (where === "above") notes.push(`May be pushed too: ${label}`);
+    }
+    return { changes: changes.length ? changes : ["No changes from this session"], notes };
+  };
+
   planTool(
     "plan_push",
     "Plan Push",
@@ -441,25 +493,22 @@ export function registerWriteTools(context: Context, plans: Plans): void {
       await plans.settlePushes(client);
       const unpushed = plans.unpushed();
       const covered = new Set((await Promise.all(targets.map((target) => locations.subtree(target)))).flatMap((tree) => [...tree]));
-      const above = await Promise.all(
-        unpushed.map(async ({ folder: changed }) => {
-          const tree = await locations.subtree(changed);
-          return !covered.has(changed) && targets.some((target) => tree.has(target));
-        }),
-      );
-      const label = ({ title, job }: Change) => (job ? `${title} (push job ${job} started earlier, success not confirmed)` : title);
-      const included = unpushed.filter((change) => covered.has(change.folder)).map(label);
-      const others = unpushed.flatMap((change, index) =>
-        covered.has(change.folder) ? [] : [`${above[index] ? "in a parent folder, may be pushed too" : "not in the chosen folders"}: ${label(change)}`],
-      );
+      const relation = async (changed: string): Promise<"included" | "above" | "outside"> => {
+        if (covered.has(changed)) return "included";
+        const tree = await locations.subtree(changed);
+        return targets.some((target) => tree.has(target)) ? "above" : "outside";
+      };
+      const { changes, notes } = (await fromScm(relation, unpushed)) ?? (await fromSession(relation, unpushed));
+      const listed = JSON.stringify([changes, notes]);
       return {
         title: `PUSH to firewalls in ${targets.join(", ")}`,
-        changes: included.length ? included : ["No changes from this session"],
+        changes: [...changes, `Push description: ${JSON.stringify(text)}`],
         impact: await Promise.all(targets.map(reach)),
-        warnings: ["CHANGES LIVE TRAFFIC", "Includes earlier unpushed changes of this service account", `Push description: ${JSON.stringify(text)}`, ...others],
+        warnings: ["CHANGES LIVE TRAFFIC", ...notes],
         verify: async () => {
-          if (JSON.stringify(plans.unpushed()) !== JSON.stringify(unpushed)) {
-            throw new Error("Other changes were made after this push was planned, so the user hasn't seen them. Nothing was pushed; create a new plan.");
+          const now = (await fromScm(relation, plans.unpushed())) ?? (await fromSession(relation, plans.unpushed()));
+          if (JSON.stringify(plans.unpushed()) !== JSON.stringify(unpushed) || JSON.stringify([now.changes, now.notes]) !== listed) {
+            throw new Error("The list of changes is no longer the one the user approved. Nothing was pushed; create a new plan.");
           }
           if ((await versions()) !== before) throw new Error("Someone pushed a configuration after the plan was made. Nothing was pushed; create a new plan.");
         },
