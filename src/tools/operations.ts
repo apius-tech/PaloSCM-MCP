@@ -48,7 +48,8 @@ export function registerOperationsTools(context: Context): void {
         const { data } = (await client.get(`${base}/jobs`, { limit: 200 })) as { data?: Item[] | null };
         const result = pushResult(job_id, data ?? []);
         if (result.state !== "running" || Date.now() + POLL_MS > deadline) {
-          const devices = await client.list("/config/setup/v1/devices");
+          // Hostnames are only labels: without them the result is still worth having.
+          const devices = await client.list("/config/setup/v1/devices").catch((): Item[] => []);
           return {
             ...result,
             firewalls: result.firewalls.map(({ serial, ...rest }) => ({

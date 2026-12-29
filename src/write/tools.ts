@@ -444,7 +444,7 @@ export function registerWriteTools(context: Context, plans: Plans): void {
       return undefined;
     }
     const account = await plans.account();
-    const groups = new Map<string, string[]>();
+    const groups = new Map<string, { kind: string; location: string; names: string[] }>();
     const notes: string[] = [];
     /** Exactly what the user approves, including times: an object edited again must not pass as the same change. */
     const approved: unknown[] = [];
@@ -456,7 +456,7 @@ export function registerWriteTools(context: Context, plans: Plans): void {
       const unclear = inFolder === "above" || (inFolder === "outside" && !(await locations.isKnown(location)));
       if (inFolder === "outside" && !unclear) continue;
       const line = `${operation} ${type} ${JSON.stringify(changed)} in ${location}`;
-      if (!author.toLowerCase().includes(account.toLowerCase())) {
+      if (!author.toLowerCase().split(/[\s,;]+/).includes(account.toLowerCase())) {
         if (!session.some((change) => concerns(change, entry))) {
           others++;
           continue;
@@ -468,13 +468,18 @@ export function registerWriteTools(context: Context, plans: Plans): void {
       approved.push(entry);
       if (unclear) notes.push(`May be pushed too: ${line}`);
       else {
-        const kind = `${operation} ${type}\n in ${location}`;
-        groups.set(kind, [...(groups.get(kind) ?? []), JSON.stringify(changed)]);
+        const kind = `${operation} ${type}`;
+        const key = JSON.stringify([kind, location]);
+        const group = groups.get(key) ?? { kind, location, names: [] };
+        group.names.push(JSON.stringify(changed));
+        groups.set(key, group);
       }
     }
-    const count = [...groups.values()].flat().length;
+    const count = [...groups.values()].reduce((sum, { names }) => sum + names.length, 0);
     // One line per kind of change keeps a large push reviewable.
-    const changes = [...groups].map(([kind, names]) => (names.length === 1 ? kind.replace("\n", () => ` ${names[0]}`) : `${kind.replace("\n", "")}: ${names.join(", ")}`));
+    const changes = [...groups.values()].map(({ kind, location, names }) =>
+      names.length === 1 ? `${kind} ${names[0]} in ${location}` : `${kind} in ${location}: ${names.join(", ")}`,
+    );
     let unlisted = 0;
     for (const change of session) {
       if ((await relation(change.folder)) === "outside") continue;

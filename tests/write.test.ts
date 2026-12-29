@@ -406,7 +406,7 @@ describe("pending changes from SCM", () => {
   it("shows what the push sends, including changes from earlier sessions, and nothing irrelevant", async () => {
     const state = {
       answer: success({
-        entry: [entry("old$&"), entry("lab", "Lab"), entry("up", "All"), entry("snip", "a-snippet"), entry("local", "111"), entry("theirs", "HQ-FW", "someone@example.com")],
+        entry: [entry("old$&"), entry("lab", "Lab"), entry("up", "All"), entry("snip", "a-snippet"), entry("local", "111"), entry("theirs", "HQ-FW", "prod-svc@1.iam")],
       }),
     };
     const { call, db } = await withPanel(state);
@@ -522,6 +522,8 @@ describe("push result", () => {
     const { call, db } = await connect(YES);
     db["/config/operations/v1/jobs"] = [main, job("8", "7", "FIN", "OK")];
     expect((await call("get_push_result", { job_id: "7" })).json).toMatchObject({ state: "succeeded", firewalls: [{ firewall: "FW-A" }] });
+    delete (db as Record<string, unknown>)["/config/setup/v1/devices"];
+    expect((await call("get_push_result", { job_id: "7" })).json).toMatchObject({ state: "succeeded", firewalls: [{ firewall: "111" }] });
     expect((await call("get_push_result", { job_id: "8" })).text).toContain("main job: 7");
     expect((await call("get_push_result", { job_id: "99" })).text).toContain("No push job 99");
   });

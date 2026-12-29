@@ -38,6 +38,7 @@ await Promise.all(Array.from({ length: 6 }, async () => { while (queue.length) r
 const jobs = JSON.parse((await call("list_jobs", { limit: 50 })).text);
 const push = jobs.data.find((job) => job.type_str === "CommitAndPush");
 if (push) report(await call("get_push_result", { job_id: String(push.id) }));
+else console.log("skip get_push_result: no push among the latest 50 jobs");
 report(await call("get_job", { job_id: String(jobs.data[0].id) }));
 const incidents = JSON.parse((await call("list_incidents", { status: "any" })).text);
 if (!incidents.total) { failures++; console.log("FAIL no incidents at all: wrong SCM_REGION?"); }
