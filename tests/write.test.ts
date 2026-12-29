@@ -408,6 +408,18 @@ describe("effects beyond the changed item", () => {
     expect((await plan({ ...update, ip_netmask: "10.9.9.9" })).warnings.join()).toContain("(not checked): dyn");
   });
 
+  it("follows dynamic groups that contain each other through tags or static groups", async () => {
+    const { call, db } = await connect(YES);
+    db[GROUPS].push(
+      { id: uuid(35), name: "last", folder: "HQ-FW", dynamic: { filter: "'zone'" } },
+      { id: uuid(36), name: "static", folder: "HQ-FW", static: ["outer"], tag: ["zone"] },
+      { id: uuid(37), name: "outer", folder: "HQ-FW", dynamic: { filter: "'tier'" } },
+      { id: uuid(38), name: "inner", folder: "HQ-FW", dynamic: { filter: "'prod'" }, tag: ["tier"] },
+    );
+    const plan = (await call("plan_address", { action: "update", name: "spare", folder: "HQ-FW", tag: ["prod"] })).json;
+    for (const group of ["inner", "outer", "last"]) expect(plan.warnings.join()).toContain(group);
+  });
+
   it("counts negated filters even for untagged objects", async () => {
     const { call, db } = await connect(YES);
     db[GROUPS].push({ id: uuid(33), name: "rest", folder: "HQ-FW", dynamic: { filter: "not 'prod'" } });

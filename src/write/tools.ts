@@ -116,7 +116,7 @@ export function registerWriteTools(context: Context, plans: Plans): void {
    * Groups and rules that use an object, in its folder and every folder that inherits it.
    * `dynamic` are groups that may contain it through `tags` (its own, before and after the change).
    */
-  const usage = async (wanted: string, target: string, tags: string[]) => {
+  const usage = async (wanted: string, target: string, tags: string[], scanRules = true) => {
     const groups = new Set<string>();
     const dynamic = new Set<string>();
     const rules = new Map<string, string>();
@@ -125,9 +125,15 @@ export function registerWriteTools(context: Context, plans: Plans): void {
       const all = await client.list(OBJECTS["address-groups"], { folder: child });
       const names = withParentGroups(new Set([wanted]), all);
       for (const entry of names) if (entry !== wanted) groups.add(entry);
-      // A tag on a group that contains the object counts as well.
-      const relevant = [...tags, ...all.filter((group) => names.has(String(group.name))).flatMap(tagsOf)];
-      for (const group of all) if (group.name !== wanted && mayMatch(group, relevant)) dynamic.add(String(group.name));
+      // Tags of groups that contain the object count as well, so repeat until no group is added.
+      for (let reached = names, size = 0; reached.size > size; ) {
+        size = reached.size;
+        const relevant = [...tags, ...all.filter((group) => reached.has(String(group.name))).flatMap(tagsOf)];
+        const matching = all.filter((group) => group.name !== wanted && mayMatch(group, relevant)).map((group) => String(group.name));
+        for (const entry of matching) dynamic.add(entry);
+        reached = withParentGroups(new Set([...reached, ...matching]), all);
+      }
+      if (!scanRules) continue;
       for (const rule of await rulesUsing(client, { folder: child }, names)) {
         rules.set(JSON.stringify([rule.rulebase, rule.folder, rule.rule]), `${rule.rulebase} rule ${rule.rule}`);
       }
@@ -155,7 +161,8 @@ export function registerWriteTools(context: Context, plans: Plans): void {
       const body = { name: wanted, folder: target, ...fields };
       const title = `Create ${label} ${JSON.stringify(wanted)} in ${target}`;
       const where = options.place && placementText(options.place);
-      const joins = resource === "security-rule" ? [] : (await usage(wanted, target, tagsOf(body))).warnings;
+      // No rule can use an item that does not exist yet.
+      const joins = resource === "security-rule" ? [] : (await usage(wanted, target, tagsOf(body), false)).warnings;
       return {
         title,
         folder: target,
