@@ -5,6 +5,9 @@ import type { Transport } from "../api/transport.js";
 const WRITABLE = {
   address: "/config/objects/v1/addresses",
   "address-group": "/config/objects/v1/address-groups",
+  service: "/config/objects/v1/services",
+  "service-group": "/config/objects/v1/service-groups",
+  tag: "/config/objects/v1/tags",
   "security-rule": "/config/security/v1/security-rules",
 } as const;
 export type Resource = keyof typeof WRITABLE;

@@ -2,6 +2,7 @@ import { z } from "zod";
 import type { Item } from "../api/client.js";
 import type { PendingChange } from "../api/pending.js";
 import { isHuge, parseAddress } from "../api/ip.js";
+import { countPorts, isWide } from "../api/ports.js";
 import { NETWORK, OBJECTS, RULEBASES } from "../api/resources.js";
 import { fetchRules } from "../api/rules.js";
 import { rulesUsing, withParentGroups } from "../tools/search.js";
@@ -13,10 +14,38 @@ import type { Placement, Resource } from "./writer.js";
 const PATHS: Record<Resource, string> = {
   address: OBJECTS.addresses,
   "address-group": OBJECTS["address-groups"],
+  service: OBJECTS.services,
+  "service-group": OBJECTS["service-groups"],
+  tag: OBJECTS.tags,
   "security-rule": RULEBASES.security,
 };
-const LABELS: Record<Resource, string> = { address: "address", "address-group": "address group", "security-rule": "security rule" };
+const LABELS: Record<Resource, string> = {
+  address: "address",
+  "address-group": "address group",
+  service: "service",
+  "service-group": "service group",
+  tag: "tag",
+  "security-rule": "security rule",
+};
+/** Object types that can carry a tag, with the word shown to the user. */
+const TAGGED = { addresses: "address", "address-groups": "address group", services: "service", "service-groups": "service group" } as const;
+// Tag colours the API accepts.
+const COLORS = [
+  "Red", "Green", "Blue", "Yellow", "Copper", "Orange", "Purple", "Gray", "Light Green", "Cyan", "Light Gray", "Blue Gray", "Lime",
+  "Black", "Gold", "Brown", "Olive", "Maroon", "Red-Orange", "Yellow-Orange", "Forest Green", "Turquoise Blue", "Azure Blue",
+  "Cerulean Blue", "Midnight Blue", "Medium Blue", "Cobalt Blue", "Violet Blue", "Blue Violet", "Medium Violet", "Medium Rose",
+  "Lavender", "Orchid", "Thistle", "Peach", "Salmon", "Magenta", "Red Violet", "Mahogany", "Burnt Sienna", "Chestnut",
+] as const; // prettier-ignore
 
+/** Whether a rule field, such as "service" in "service=web", can refer to this kind of object at all. */
+function refersTo(resource: Resource, via: string): boolean {
+  const [field] = via.split(/[.=]/);
+  if (resource === "tag") return field === "tag" || field === "group_tag";
+  if (resource === "service" || resource === "service-group") return field === "service";
+  return !["service", "tag", "group_tag"].includes(field);
+}
+
+const WIDE = "Covers (almost) every port: rules that use it become open";
 const HUGE = "Covers (almost) every address: rules that use it become open";
 const dynamicWarning = (names: string[]) => (names.length ? [`Members of dynamic groups not checked: ${names.join(", ")}`] : []);
 const dynamicUse = (names: string[]) => (names.length ? [`May also be used through dynamic groups (not checked): ${names.join(", ")}`] : []);
@@ -27,6 +56,8 @@ const mayMatch = (group: Item, tags: string[]) => {
   const filter = (group.dynamic as { filter?: unknown } | null)?.filter;
   return typeof filter !== "string" || /\bnot\b/i.test(filter) || tags.some((tag) => filter.includes(tag));
 };
+const isWideService = ({ protocol }: Item): boolean =>
+  Object.values((protocol ?? {}) as Record<string, Item>).some(({ port }) => typeof port === "string" && isWide(port));
 const NOT_LIVE = "Not live until a push";
 const name = z.string().min(1).max(63);
 const NEW_NAME = /^[A-Za-z0-9_][A-Za-z0-9 _.-]*$/;
@@ -117,29 +148,41 @@ export function registerWriteTools(context: Context, plans: Plans): void {
    * Groups and rules that use an object, in its folder and every folder that inherits it.
    * `dynamic` are groups that may contain it through `tags` (its own, before and after the change).
    */
-  const usage = async (wanted: string, target: string, tags: string[], scanRules = true) => {
-    const groups = new Set<string>();
+  const usage = async (resource: Resource, wanted: string, target: string, tags: string[], scanRules = true) => {
+    const holders = new Set<string>();
     const dynamic = new Set<string>();
     const rules = new Map<string, string>();
+    const isAddress = resource === "address" || resource === "address-group";
     // One folder at a time: a high-level folder has many below it.
     for (const child of await locations.foldersUnder(target)) {
-      const all = await client.list(OBJECTS["address-groups"], { folder: child });
-      const names = withParentGroups(new Set([wanted]), all);
-      for (const entry of names) if (entry !== wanted) groups.add(entry);
-      // Tags of groups that contain the object count as well, so repeat until no group is added.
-      for (let reached = names, size = 0; reached.size > size; ) {
-        size = reached.size;
-        const relevant = [...tags, ...all.filter((group) => reached.has(String(group.name))).flatMap(tagsOf)];
-        const matching = all.filter((group) => group.name !== wanted && mayMatch(group, relevant)).map((group) => String(group.name));
-        for (const entry of matching) dynamic.add(entry);
-        reached = withParentGroups(new Set([...reached, ...matching]), all);
+      let names = new Set([wanted]);
+      if (resource === "tag") {
+        for (const type of Object.keys(TAGGED) as Array<keyof typeof TAGGED>) {
+          for (const item of await client.list(OBJECTS[type], { folder: child })) {
+            const filter = (item.dynamic as { filter?: unknown } | undefined)?.filter;
+            if (tagsOf(item).includes(wanted) || (typeof filter === "string" && filter.includes(wanted))) holders.add(`${TAGGED[type]} ${item.name}`);
+          }
+        }
+      } else {
+        const all = await client.list(OBJECTS[isAddress ? "address-groups" : "service-groups"], { folder: child });
+        names = withParentGroups(names, all);
+        for (const entry of names) if (entry !== wanted) holders.add(`group ${entry}`);
+        // Tags of groups that contain the object count as well, so repeat until no group is added.
+        for (let reached = names, size = 0; isAddress && reached.size > size; ) {
+          size = reached.size;
+          const relevant = [...tags, ...all.filter((group) => reached.has(String(group.name))).flatMap(tagsOf)];
+          const matching = all.filter((group) => group.name !== wanted && mayMatch(group, relevant)).map((group) => String(group.name));
+          for (const entry of matching) dynamic.add(entry);
+          reached = withParentGroups(new Set([...reached, ...matching]), all);
+        }
       }
       if (!scanRules) continue;
       for (const rule of await rulesUsing(client, { folder: child }, names)) {
+        if (!rule.via.some((via) => refersTo(resource, via))) continue;
         rules.set(JSON.stringify([rule.rulebase, rule.folder, rule.rule]), `${rule.rulebase} rule ${rule.rule}`);
       }
     }
-    return { groups: [...groups], rules: [...rules.values()], warnings: dynamicUse([...dynamic]) };
+    return { holders: [...holders], rules: [...rules.values()], warnings: dynamicUse([...dynamic]) };
   };
   const summary = (items: string[]) => `${items.slice(0, 8).join(", ")}${items.length > 8 ? ` and ${items.length - 8} more` : ""}`;
 
@@ -157,13 +200,13 @@ export function registerWriteTools(context: Context, plans: Plans): void {
 
     if (verb === "create") {
       if (!NEW_NAME.test(wanted)) throw new Error("A new name may contain only letters, digits, spaces and _ . -");
-      if (resource !== "security-rule" && isLiteral(wanted)) throw new Error("A name that looks like an IP address is misleading in rules. Choose another one.");
+      if ((resource === "address" || resource === "address-group") && isLiteral(wanted)) throw new Error("A name that looks like an IP address is misleading in rules. Choose another one.");
       await absent(resource, wanted, target);
       const body = { name: wanted, folder: target, ...fields };
       const title = `Create ${label} ${JSON.stringify(wanted)} in ${target}`;
       const where = options.place && placementText(options.place);
       // No rule can use an item that does not exist yet.
-      const joins = resource === "security-rule" ? [] : (await usage(wanted, target, tagsOf(body), false)).warnings;
+      const joins = resource === "security-rule" ? [] : (await usage(resource, wanted, target, tagsOf(body), false)).warnings;
       return {
         title,
         folder: target,
@@ -190,9 +233,9 @@ export function registerWriteTools(context: Context, plans: Plans): void {
     if (verb === "delete") {
       let leaves: string[] = [];
       if (resource !== "security-rule") {
-        const { groups, rules, warnings } = await usage(wanted, target, tagsOf(item));
+        const { holders, rules, warnings } = await usage(resource, wanted, target, tagsOf(item));
         leaves = warnings;
-        const users = [...groups.map((entry) => `group ${entry}`), ...rules];
+        const users = [...holders, ...rules];
         if (users.length) throw new Error(`"${wanted}" is still used by: ${summary(users)}.`);
       }
       const title = `Delete ${label} ${JSON.stringify(wanted)} from ${target}`;
@@ -216,7 +259,7 @@ export function registerWriteTools(context: Context, plans: Plans): void {
     const title = `Update ${label} ${JSON.stringify(wanted)} in ${target}`;
     let joins: string[] = [];
     if (resource !== "security-rule") {
-      const { rules, warnings } = await usage(wanted, target, [...tagsOf(item), ...tagsOf(body)]);
+      const { rules, warnings } = await usage(resource, wanted, target, [...tagsOf(item), ...tagsOf(body)]);
       joins = warnings;
       const none = warnings.length ? "No direct use in rules" : "Not used by any rule";
       impact.push(rules.length ? `Used by ${rules.length} rules: ${summary(rules)}` : none);
@@ -251,6 +294,47 @@ export function registerWriteTools(context: Context, plans: Plans): void {
     const named = new Set([...addresses, ...groups].map((item) => item.name));
     const isOpen = (value: string) => value === "any" || (named.has(value) ? open.has(value) : isLiteral(value) && isHuge(value));
     return { open: list.some(isOpen), dynamic: list.filter((value) => dynamic.has(value)) };
+  };
+
+  /** The full member list a group should end up with, or undefined when the members stay as they are. */
+  const memberList = async (
+    resource: "address-group" | "service-group",
+    field: "static" | "members",
+    args: { action: z.infer<typeof action>; name: string; members?: string[]; add_members?: string[]; remove_members?: string[] },
+    target: string,
+  ): Promise<string[] | undefined> => {
+    const { action: verb, name: wanted, members, add_members, remove_members } = args;
+    if (!add_members && !remove_members) {
+      if (verb === "create" && !members) throw new Error("A new group needs members.");
+      return members;
+    }
+    if (verb !== "update" || members) throw new Error("add_members/remove_members work only with action=update and without members.");
+    const current = (await own(resource, wanted, target)).item[field];
+    if (!Array.isArray(current)) throw new Error(`"${wanted}" is a dynamic group; its members come from tags.`);
+    const missing = (remove_members ?? []).filter((member) => !current.includes(member));
+    if (missing.length) throw new Error(`Not members of "${wanted}": ${missing.join(", ")}.`);
+    const list = [...new Set([...current, ...(add_members ?? [])])].filter((member) => !remove_members?.includes(member));
+    if (!list.length) throw new Error("A group can't be left empty.");
+    return list;
+  };
+
+  const serviceLists = (target: string) =>
+    Promise.all((["services", "service-groups"] as const).map((type) => client.list(OBJECTS[type], { folder: target })));
+  const requireServices = async (values: string[], target: string) => {
+    const wanted = values.filter((value) => value !== "any" && value !== "application-default");
+    if (!wanted.length) return;
+    const known = new Set((await serviceLists(target)).flat().map((item) => item.name));
+    const unknown = wanted.filter((value) => !known.has(value));
+    if (unknown.length) throw new Error(`Services not defined in ${target} or its parents: ${unknown.join(", ")}. Create them first or fix the names.`);
+  };
+  /** Whether the services cover (almost) every port, directly or through groups. */
+  const openServices = async (values: unknown, target: string): Promise<boolean> => {
+    const list = Array.isArray(values) ? values.map(String) : [];
+    if (list.includes("any")) return true;
+    if (list.every((value) => value === "application-default")) return false;
+    const [services, groups] = await serviceLists(target);
+    const wide = withParentGroups(new Set(services.filter(isWideService).map((item) => String(item.name))), groups);
+    return list.some((value) => wide.has(value));
   };
 
   planTool(
@@ -294,17 +378,7 @@ export function registerWriteTools(context: Context, plans: Plans): void {
     },
     async ({ action: verb, name: wanted, folder: input, members, add_members, remove_members, description: text, tag }) => {
       const target = (await container(input)).folder;
-      let list = members;
-      if (add_members || remove_members) {
-        if (verb !== "update" || members) throw new Error("add_members/remove_members work only with action=update and without members.");
-        const current = (await own("address-group", wanted, target)).item.static;
-        if (!Array.isArray(current)) throw new Error(`"${wanted}" is a dynamic group; its members come from tags.`);
-        const missing = (remove_members ?? []).filter((member) => !current.includes(member));
-        if (missing.length) throw new Error(`Not members of "${wanted}": ${missing.join(", ")}.`);
-        list = [...new Set([...current, ...(add_members ?? [])])].filter((member) => !remove_members?.includes(member));
-        if (!list.length) throw new Error("A group can't be left empty.");
-      }
-      if (verb === "create" && !list) throw new Error("A new group needs members.");
+      const list = await memberList("address-group", "static", { action: verb, name: wanted, members, add_members, remove_members }, target);
       if (list?.includes("any")) throw new Error('"any" can\'t be a group member.');
       if (verb !== "delete") await requireAddresses(add_members ?? members ?? [], target);
       return draft("address-group", verb, wanted, target, defined({ static: list, description: text, tag }), {
@@ -317,13 +391,69 @@ export function registerWriteTools(context: Context, plans: Plans): void {
     },
   );
 
+  planTool(
+    "plan_service",
+    "Plan Service Change",
+    'Creates, updates or deletes a TCP or UDP service. A new one needs protocol and port. Ports: "443", "80,8080" or "8000-8100".',
+    { action, name, folder, protocol: z.enum(["tcp", "udp"]).optional(), port: z.string().optional(), source_port: z.string().optional(), description, tag: tags },
+    async ({ action: verb, name: wanted, folder: input, protocol, port, source_port, description: text, tag }) => {
+      const target = (await container(input)).folder;
+      for (const value of [port, source_port]) {
+        if (value !== undefined && countPorts(value) === undefined) throw new Error(`"${value}" is not a valid list of ports, e.g. 443 or 80,8000-8100.`);
+      }
+      if (verb === "create" && (!protocol || !port)) throw new Error("A new service needs protocol and port.");
+      let nested: Item | undefined;
+      if (verb !== "delete" && (protocol || port || source_port)) {
+        const current = verb === "update" ? ((await own("service", wanted, target)).item.protocol as Record<string, Item> | undefined) : undefined;
+        const kind = protocol ?? Object.keys(current ?? {})[0];
+        if (!kind) throw new Error("Give the protocol: tcp or udp.");
+        // Ports carry over when only the protocol changes; its timeouts don't, they differ between tcp and udp.
+        const { override, ...ports } = Object.values(current ?? {})[0] ?? {};
+        nested = { [kind]: defined({ ...ports, ...(current?.[kind] ? { override } : {}), ...defined({ port, source_port }) }) };
+      }
+      return draft("service", verb, wanted, target, defined({ protocol: nested, description: text, tag }), {
+        warnings: async (after) => (isWideService(after) ? [WIDE] : []),
+      });
+    },
+  );
+
+  planTool(
+    "plan_service_group",
+    "Plan Service Group Change",
+    "Creates, updates or deletes a group of services. To edit members use add_members/remove_members; `members` replaces the whole list.",
+    { action, name, folder, members: names.optional(), add_members: names.optional(), remove_members: names.optional(), tag: tags },
+    async ({ action: verb, name: wanted, folder: input, members, add_members, remove_members, tag }) => {
+      const target = (await container(input)).folder;
+      const list = await memberList("service-group", "members", { action: verb, name: wanted, members, add_members, remove_members }, target);
+      if (list?.some((member) => member === "any" || member === "application-default")) throw new Error('"any" and "application-default" can\'t be group members.');
+      if (list?.includes(wanted)) throw new Error("A group can't contain itself.");
+      if (verb !== "delete") await requireServices(add_members ?? members ?? [], target);
+      return draft("service-group", verb, wanted, target, defined({ members: list, tag }), {
+        warnings: async (after) => ((await openServices(after.members, target)) ? [WIDE] : []),
+      });
+    },
+  );
+
+  planTool(
+    "plan_tag",
+    "Plan Tag Change",
+    "Creates, updates or deletes a tag. A tag can't be renamed.",
+    { action, name: z.string().min(1).max(127), folder, color: z.enum(COLORS).optional(), comments: z.string().max(1023).optional() },
+    async ({ action: verb, name: wanted, folder: input, ...fields }) => draft("tag", verb, wanted, (await container(input)).folder, defined(fields)),
+  );
+
   const ruleWarnings = async (rule: Item, target: string): Promise<string[]> => {
     const has = (key: string) => Array.isArray(rule[key]) && (rule[key] as unknown[]).includes("any");
-    const [source, destination] = await Promise.all([openAddresses(rule.source, target), openAddresses(rule.destination, target)]);
+    const [source, destination, service] = await Promise.all([
+      openAddresses(rule.source, target),
+      openAddresses(rule.destination, target),
+      openServices(rule.service, target),
+    ]);
     const open = [
       ...(source.open || rule.negate_source === true ? ["source"] : []),
       ...(destination.open || rule.negate_destination === true ? ["destination"] : []),
-      ...["application", "service"].filter(has),
+      ...(has("application") ? ["application"] : []),
+      ...(service ? ["service"] : []),
     ];
     const allow = rule.action === "allow" && rule.disabled !== true;
     const wide = open.length >= 3 || (open.includes("source") && open.includes("destination"));
@@ -371,6 +501,7 @@ export function registerWriteTools(context: Context, plans: Plans): void {
       if (verb !== "create" && place) throw new Error("Use plan_rule_move to move an existing rule.");
       if (verb !== "delete") {
         await requireAddresses([...(rest.source ?? []), ...(rest.destination ?? [])], target);
+        await requireServices(rest.service ?? [], target);
         const zones = [...(rest.from ?? []), ...(rest.to ?? [])].filter((zone) => zone !== "any");
         if (zones.length) {
           const known = new Set((await client.list(NETWORK.zones, { folder: target })).map((zone) => zone.name));

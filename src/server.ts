@@ -15,7 +15,7 @@ import { Plans } from "./write/plans.js";
 import { registerWriteTools } from "./write/tools.js";
 import { ScmWriter } from "./write/writer.js";
 
-export const VERSION = "2.3.0";
+export const VERSION = "2.4.0";
 
 interface Settings {
   client: ScmClient;
