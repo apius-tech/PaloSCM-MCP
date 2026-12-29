@@ -383,7 +383,7 @@ describe("pending changes from SCM", () => {
   const push = { folders: ["HQ-FW"], description: "CHG-1 test" };
 
   /** Only panel host 3 belongs to this tenant. `answer` is what it says about pending changes. */
-  async function withPanel(state: { answer: unknown }) {
+  async function withPanel(state: { answer: unknown; panelLatest?: object }) {
     const setup = await connect(YES);
     const scm = globalThis.fetch;
     const reply = (body: unknown) => new Response(JSON.stringify(body));
@@ -395,7 +395,7 @@ describe("pending changes from SCM", () => {
       hosts.add(url.host);
       expect(init.method).toBe("GET");
       const ours = url.host === "paas-3.prod.de.panorama.paloaltonetworks.com";
-      if (url.pathname === PANEL) return reply([ours ? latest : { ...latest, description: "other tenant" }]);
+      if (url.pathname === PANEL) return reply([ours ? (state.panelLatest ?? latest) : { ...latest, description: "other tenant" }]);
       expect(ours && url.searchParams.get("from")).toBe("170");
       return reply(state.answer);
     });
@@ -406,14 +406,14 @@ describe("pending changes from SCM", () => {
   it("shows what the push sends, including changes from earlier sessions, and nothing irrelevant", async () => {
     const state = {
       answer: success({
-        entry: [entry("old"), entry("lab", "Lab"), entry("up", "All"), entry("snip", "a-snippet"), entry("local", "111"), entry("theirs", "HQ-FW", "someone@example.com")],
+        entry: [entry("old$&"), entry("lab", "Lab"), entry("up", "All"), entry("snip", "a-snippet"), entry("local", "111"), entry("theirs", "HQ-FW", "someone@example.com")],
       }),
     };
     const { call, db } = await withPanel(state);
     db["/config/setup/v1/folders"].push({ name: "Lab", type: "container", parent: "All" });
     const { changes, warnings } = (await call("plan_push", push)).json;
     expect(changes).toEqual([
-      'Sends 2 changes: create address "old" in HQ-FW',
+      'Sends 2 changes: create address "old$&" in HQ-FW',
       'create address "local" in 111',
       "Stays pending: 1 by other accounts",
       'Push description: "CHG-1 test"',
@@ -463,6 +463,25 @@ describe("pending changes from SCM", () => {
     expect((await call("plan_push", push)).json.warnings.join()).toContain("SCM doesn't list as pending: 1");
     state.answer = success({ entry: [entry("web", "HQ-FW", "someone@example.com", "edit")] });
     expect((await call("plan_push", push)).json.warnings.join()).toContain('May be pushed too: edit address "web" in HQ-FW, changed here and then by someone@example.com');
+  });
+
+  it("does not trust a host that has fallen behind", async () => {
+    const state: { answer: unknown; panelLatest?: object } = { answer: success({ entry: entry("web") }) };
+    const { call } = await withPanel(state);
+    expect((await call("list_pending_changes", {})).json.total).toBe(1);
+    state.panelLatest = { ...latest, id: 169 };
+    state.answer = success("No changes found");
+    expect((await call("list_pending_changes", {})).text).toContain("Pending changes are unknown");
+  });
+
+  it("groups many changes and sends a push too large to review to SCM", async () => {
+    const many = (count: number) => success({ entry: Array.from({ length: count }, (_, i) => entry(`address-${i}`)) });
+    const state = { answer: many(60) };
+    const { call } = await withPanel(state);
+    const { changes } = (await call("plan_push", push)).json;
+    expect(changes[0]).toMatch(/^Sends 60 changes: create address in HQ-FW: "address-0", "address-1", .*"address-59"$/);
+    state.answer = many(600);
+    expect((await call("plan_push", push)).text).toContain("Review and push it in SCM");
   });
 
   it("reports an empty list only when SCM says so", async () => {

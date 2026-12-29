@@ -34,7 +34,8 @@ export class PendingChanges {
     const { data } = (await this.client.get(VERSIONS, { limit: 1 })) as { data?: Item[] };
     const latest = data?.[0];
     if (typeof latest?.id !== "number") throw new Error("SCM did not report its latest configuration version");
-    this.host ??= await this.findHost(latest, this.region);
+    // Checked every time: a host that doesn't know the latest version would answer for an older one.
+    if (!this.host || !(await this.knows(this.host, latest).catch(() => false))) this.host = await this.findHost(latest, this.region);
 
     const answer = (await this.client.get(`${PANEL_VERSIONS}/compare/version`, { from: latest.id }, this.options(this.host))) as {
       result?: { "@status"?: unknown; result?: unknown };
@@ -49,16 +50,20 @@ export class PendingChanges {
 
   /** The panel of a tenant runs on one of several numbered hosts. The right one knows our latest version. */
   private findHost(latest: Item, region: string): Promise<PanelHost> {
-    const fingerprint = (item?: Item) => JSON.stringify([item?.id, item?.date, item?.admin, item?.description]);
     const attempts = Array.from({ length: PANEL_HOSTS }, async (_, index) => {
       const host: PanelHost = `panel-${index + 1}.${region}`;
-      const versions = await this.client.get(PANEL_VERSIONS, { limit: 1, offset: 0 }, this.options(host));
-      if (!Array.isArray(versions) || fingerprint(versions[0]) !== fingerprint(latest)) throw new Error("Not this tenant's host");
+      if (!(await this.knows(host, latest))) throw new Error("Not this tenant's host");
       return host;
     });
     return Promise.any(attempts).catch(() => {
       throw new Error("SCM's panel API did not answer");
     });
+  }
+
+  private async knows(host: PanelHost, latest: Item): Promise<boolean> {
+    const fingerprint = (item?: Item) => JSON.stringify([item?.id, item?.date, item?.admin, item?.description]);
+    const versions = await this.client.get(PANEL_VERSIONS, { limit: 1, offset: 0 }, this.options(host));
+    return Array.isArray(versions) && fingerprint(versions[0]) === fingerprint(latest);
   }
 
   private readonly options = (host: PanelHost) => ({ host, timeoutMs: TIMEOUT_MS, retry: false });

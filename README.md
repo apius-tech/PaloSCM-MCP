@@ -99,7 +99,7 @@ With `SCM_ALLOW_WRITE=true` and a service account that may write:
 ## Privacy
 
 - **No data collection**, telemetry or analytics.
-- **Direct communication only:** requests go from your machine to `auth.apps`, `api.strata` and `api.sase` under `paloaltonetworks.com`.
+- **Direct communication only:** requests go from your machine only to `paloaltonetworks.com`: `auth.apps`, `api.strata`, `api.sase` and, for pending changes, the web panel hosts of your region (`paas-<number>.prod.<region>.panorama`).
 - **Your AI provider sees the answers.** Firewall configuration returned by the tools becomes part of the conversation with your model. Known secret fields are masked, but names, addresses and descriptions are not.
 - **Nothing is stored.** Data and plans live only in memory.
 

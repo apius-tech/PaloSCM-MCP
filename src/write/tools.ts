@@ -444,7 +444,7 @@ export function registerWriteTools(context: Context, plans: Plans): void {
       return undefined;
     }
     const account = await plans.account();
-    const changes: string[] = [];
+    const groups = new Map<string, string[]>();
     const notes: string[] = [];
     /** Exactly what the user approves, including times: an object edited again must not pass as the same change. */
     const approved: unknown[] = [];
@@ -467,8 +467,14 @@ export function registerWriteTools(context: Context, plans: Plans): void {
       }
       approved.push(entry);
       if (unclear) notes.push(`May be pushed too: ${line}`);
-      else changes.push(line);
+      else {
+        const kind = `${operation} ${type}\n in ${location}`;
+        groups.set(kind, [...(groups.get(kind) ?? []), JSON.stringify(changed)]);
+      }
     }
+    const count = [...groups.values()].flat().length;
+    // One line per kind of change keeps a large push reviewable.
+    const changes = [...groups].map(([kind, names]) => (names.length === 1 ? kind.replace("\n", () => ` ${names[0]}`) : `${kind.replace("\n", "")}: ${names.join(", ")}`));
     let unlisted = 0;
     for (const change of session) {
       if ((await relation(change.folder)) === "outside") continue;
@@ -479,7 +485,7 @@ export function registerWriteTools(context: Context, plans: Plans): void {
     if (unlisted) notes.push(`Changes made here that SCM doesn't list as pending: ${unlisted}. Fine if you undid them`);
     return {
       changes: [
-        changes.length ? `Sends ${changes.length === 1 ? "1 change" : `${changes.length} changes`}: ${changes[0]}` : "Sends no changes: nothing of this account is pending here",
+        count ? `Sends ${count === 1 ? "1 change" : `${count} changes`}: ${changes[0]}` : "Sends no changes: nothing of this account is pending here",
         ...changes.slice(1),
         ...(others ? [`Stays pending: ${others} by other accounts`] : []),
       ],
@@ -529,6 +535,7 @@ export function registerWriteTools(context: Context, plans: Plans): void {
         changes: [...changes, `Push description: ${JSON.stringify(text)}`],
         impact: await Promise.all(targets.map(reach)),
         warnings: ["CHANGES LIVE TRAFFIC", ...notes],
+        tooLarge: "Review and push it in SCM, or choose fewer folders.",
         verify: async () => {
           const now = (await fromScm(relation, plans.unpushed())) ?? (await fromSession(relation, plans.unpushed()));
           if (JSON.stringify(plans.unpushed()) !== JSON.stringify(unpushed) || JSON.stringify([now.changes, now.notes, now.approved]) !== listed) {
