@@ -56,7 +56,6 @@ if [[ -n "$(git ls-remote origin "refs/heads/$branch")" ]]; then
     if [[ "$(git rev-parse "$(tree):server")" == "$(git rev-parse "$head:server")" ]]; then
       echo "$published is already published"
       publish=false
-      version="$published"
     else
       version="${published%.*}.$((${published##*.} + 1))"
       stamp "$version"
@@ -64,18 +63,22 @@ if [[ -n "$(git ls-remote origin "refs/heads/$branch")" ]]; then
   fi
 fi
 
-if $publish; then
-  commit="$(git commit-tree "$(tree)" ${parent[@]+"${parent[@]}"} -m "palo-scm $version" -m "Built from $(git rev-parse HEAD)")"
-  if $dry_run; then echo "[dry-run] $version → $commit"; exit 0; fi
-  git push --quiet origin "$commit:refs/heads/$branch"
-  echo "Published palo-scm $version ($commit)"
-  source="$(git rev-parse HEAD)"
-else
-  source="$(git show -s --format=%b "$head" | sed -n 's/^Built from //p')"
-fi
+release() { # Creates the GitHub release of a version, unless it exists: release <version> <source commit>
+  local text notes
+  if $dry_run || gh release view "v$1" >/dev/null 2>&1; then return; fi
+  text="$(awk -v heading="## $1" '$0 == heading { on = 1; next } /^## / { on = 0 } on' CHANGELOG.md)"
+  if [[ -n "$text" ]]; then notes=(--notes "$text"); else notes=(--generate-notes); fi
+  gh release create "v$1" --target "$2" --title "v$1" "${notes[@]}"
+}
 
-# Separate from the push, so a failed release is made up for by the next run.
-if $dry_run || gh release view "v$version" >/dev/null 2>&1; then exit 0; fi
-notes="$(awk -v heading="## $version" '$0 == heading { on = 1; next } /^## / { on = 0 } on' CHANGELOG.md)"
-if [[ -n "$notes" ]]; then notes=(--notes "$notes"); else notes=(--generate-notes); fi
-gh release create "v$version" --target "$source" --title "v$version" "${notes[@]}"
+# Make up for a release that failed last time. That must not hold back a new version.
+if [[ -n "${published:-}" ]]; then
+  release "$published" "$(git show -s --format=%b "$head" | sed -n 's/^Built from //p')" || echo "::warning::No release for $published"
+fi
+$publish || exit 0
+
+commit="$(git commit-tree "$(tree)" ${parent[@]+"${parent[@]}"} -m "palo-scm $version" -m "Built from $(git rev-parse HEAD)")"
+if $dry_run; then echo "[dry-run] $version → $commit"; exit 0; fi
+git push --quiet origin "$commit:refs/heads/$branch"
+echo "Published palo-scm $version ($commit)"
+release "$version" "$(git rev-parse HEAD)"
