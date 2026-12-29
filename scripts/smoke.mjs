@@ -15,7 +15,7 @@ for (const tool of tools) {
   const props = tool.inputSchema.properties ?? {};
   const kind = props.type ? "type" : props.rulebase ? "rulebase" : undefined;
   const base = { ...(props.location && { location: folder }), ...(props.firewall && { firewall }), ...(props.query && { query }) };
-  if (["get_job", "get_incident", "get_rule_recommendations"].includes(tool.name)) continue; // need an id, see below
+  if (["get_job", "get_push_result", "get_incident", "get_rule_recommendations"].includes(tool.name)) continue; // need an id, see below
   for (const value of kind ? props[kind].enum : [undefined]) cases.push([tool.name, { ...base, ...(value && { [kind]: value }) }]);
 }
 cases.push(["get_rules", { location: firewall, limit: 2 }]);
@@ -35,7 +35,10 @@ const report = (r) => {
 };
 const queue = [...cases];
 await Promise.all(Array.from({ length: 6 }, async () => { while (queue.length) report(await call(...queue.shift())); }));
-const jobs = JSON.parse((await call("list_jobs", { limit: 1 })).text);
+const jobs = JSON.parse((await call("list_jobs", { limit: 50 })).text);
+const push = jobs.data.find((job) => job.type_str === "CommitAndPush");
+if (push) report(await call("get_push_result", { job_id: String(push.id) }));
+else console.log("skip get_push_result: no push among the latest 50 jobs");
 report(await call("get_job", { job_id: String(jobs.data[0].id) }));
 const incidents = JSON.parse((await call("list_incidents", { status: "any" })).text);
 if (!incidents.total) { failures++; console.log("FAIL no incidents at all: wrong SCM_REGION?"); }

@@ -19,6 +19,8 @@ export interface Draft {
   /** Fails if SCM no longer looks the way it did when the plan was made. */
   verify?: () => Promise<void>;
   run: (writer: ScmWriter) => Promise<unknown>;
+  /** What to do instead when the change is too large for the dialog. */
+  tooLarge?: string;
 }
 
 type Plan = Draft & { expiresAt: number };
@@ -72,7 +74,7 @@ function layout(facts: string[], reserved: number): string[] {
  * What the user approves, cut into pages that are shown in full. Built only from the plan,
  * never from what the model says about it. Warnings and affected firewalls come first.
  */
-export function confirmationPages({ title, changes, impact, warnings }: Draft): string[] {
+export function confirmationPages({ title, changes, impact, warnings, tooLarge }: Draft): string[] {
   const safe = (text: string) => text.replace(/\s*[\r\n\u2028\u2029]+\s*/g, " ⏎ ").replace(/[\p{Cc}\p{Cf}▶↳]/gu, "");
   const facts = [safe(title), ...warnings.map((line) => `⚠️ ${safe(line)}`), ...impact.map(safe), ...changes.map(safe)];
 
@@ -81,7 +83,7 @@ export function confirmationPages({ title, changes, impact, warnings }: Draft): 
 
   const rows = layout(facts, width("▶ [12/12, Accept = APPLY] "));
   const count = Math.ceil(rows.length / ROWS);
-  if (count > MAX_PAGES) throw new Error("This change is too large to review in a dialog. Nothing was changed; split it into smaller ones.");
+  if (count > MAX_PAGES) throw new Error(`This change is too large to review in a dialog. Nothing was changed. ${tooLarge ?? "Split it into smaller ones."}`);
   return Array.from({ length: count }, (_, index) => {
     const step = index === count - 1 ? "Accept = APPLY" : "Accept = next";
     return `${COUNTER} [${index + 1}/${count}, ${step}] ${rows.slice(index * ROWS, (index + 1) * ROWS).join("\n")}`;
@@ -100,6 +102,11 @@ export class Plans {
     private readonly server: McpServer,
     private readonly writer: ScmWriter,
   ) {}
+
+  /** The account whose changes a push covers. */
+  account(): Promise<string> {
+    return this.writer.account();
+  }
 
   unpushed(): readonly Change[] {
     return [...this.changes];

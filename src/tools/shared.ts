@@ -2,11 +2,13 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { Item, ScmClient } from "../api/client.js";
 import type { Location, Locations } from "../api/locations.js";
+import type { PendingChanges } from "../api/pending.js";
 
 export interface Context {
   server: McpServer;
   client: ScmClient;
   locations: Locations;
+  pending: PendingChanges;
   /** Data region of the tenant, e.g. "de". */
   region?: string;
 }

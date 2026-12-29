@@ -3,7 +3,7 @@ import { Transport, type Item, type Options, type Query } from "./transport.js";
 export type { Item, Query } from "./transport.js";
 
 const PAGE_SIZE = 1000;
-const READ_PATH = /^(\/[A-Za-z0-9_-]+)+$/;
+const READ_PATH = /^(\/(v\d+\.\d+|[A-Za-z0-9_-]+))+$/;
 
 /**
  * Searches that the API only offers as POST. Each one is a fixed path that reads

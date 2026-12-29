@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { Item } from "../api/client.js";
+import type { PendingChange } from "../api/pending.js";
 import { isHuge, parseAddress } from "../api/ip.js";
 import { NETWORK, OBJECTS, RULEBASES } from "../api/resources.js";
 import { fetchRules } from "../api/rules.js";
@@ -42,7 +43,7 @@ const isLiteral = (value: string) => parseAddress(value) !== undefined;
 const defined = (item: Item): Item => Object.fromEntries(Object.entries(item).filter(([, value]) => value !== undefined));
 
 export function registerWriteTools(context: Context, plans: Plans): void {
-  const { client, locations } = context;
+  const { client, locations, pending } = context;
 
   const planTool = <Shape extends z.ZodRawShape>(
     toolName: string,
@@ -429,6 +430,88 @@ export function registerWriteTools(context: Context, plans: Plans): void {
     },
   );
 
+  type Relation = (changed: string) => Promise<"included" | "above" | "outside">;
+  const unconfirmed = ({ title, job }: Change) => `${title} (push job ${job} started earlier, success not confirmed)`;
+
+  const concerns = (change: Change, entry: PendingChange) => change.folder === entry.location && change.title.includes(JSON.stringify(entry.name));
+
+  /** What a push will send according to SCM itself, or undefined when SCM doesn't say. */
+  const fromScm = async (relation: Relation, session: readonly Change[]) => {
+    let all;
+    try {
+      all = await pending.list();
+    } catch {
+      return undefined;
+    }
+    const account = await plans.account();
+    const groups = new Map<string, { kind: string; location: string; names: string[] }>();
+    const notes: string[] = [];
+    /** Exactly what the user approves, including times: an object edited again must not pass as the same change. */
+    const approved: unknown[] = [];
+    let others = 0;
+    for (const entry of all) {
+      const { account: author, location, operation, type, name: changed } = entry;
+      const inFolder = await relation(location);
+      // Snippets and global settings aren't in the folder tree, so it's unclear which firewalls they reach.
+      const unclear = inFolder === "above" || (inFolder === "outside" && !(await locations.isKnown(location)));
+      if (inFolder === "outside" && !unclear) continue;
+      const line = `${operation} ${type} ${JSON.stringify(changed)} in ${location}`;
+      if (!author.toLowerCase().split(/[\s,;]+/).includes(account.toLowerCase())) {
+        if (!session.some((change) => concerns(change, entry))) {
+          others++;
+          continue;
+        }
+        approved.push(entry);
+        notes.push(`May be pushed too: ${line}, changed here and then by ${author}`);
+        continue;
+      }
+      approved.push(entry);
+      if (unclear) notes.push(`May be pushed too: ${line}`);
+      else {
+        const kind = `${operation} ${type}`;
+        const key = JSON.stringify([kind, location]);
+        const group = groups.get(key) ?? { kind, location, names: [] };
+        group.names.push(JSON.stringify(changed));
+        groups.set(key, group);
+      }
+    }
+    const count = [...groups.values()].reduce((sum, { names }) => sum + names.length, 0);
+    // One line per kind of change keeps a large push reviewable.
+    const changes = [...groups.values()].map(({ kind, location, names }) =>
+      names.length === 1 ? `${kind} ${names[0]} in ${location}` : `${kind} in ${location}: ${names.join(", ")}`,
+    );
+    let unlisted = 0;
+    for (const change of session) {
+      if ((await relation(change.folder)) === "outside") continue;
+      if (change.job) notes.push(unconfirmed(change));
+      else if (!all.some((entry) => concerns(change, entry))) unlisted++;
+    }
+    // Normal for a change that was undone; otherwise SCM's list can't be complete.
+    if (unlisted) notes.push(`Changes made here that SCM doesn't list as pending: ${unlisted}. Fine if you undid them`);
+    return {
+      changes: [
+        count ? `Sends ${count === 1 ? "1 change" : `${count} changes`}: ${changes[0]}` : "Sends no changes: nothing of this account is pending here",
+        ...changes.slice(1),
+        ...(others ? [`Stays pending: ${others} by other accounts`] : []),
+      ],
+      notes,
+      approved,
+    };
+  };
+
+  /** Fallback: only what this process changed itself. */
+  const fromSession = async (relation: Relation, session: readonly Change[]) => {
+    const changes: string[] = [];
+    const notes = ["FULL LIST UNKNOWN. Check it in SCM: Configuration > Operations > Config Version Snapshots", "Older unpushed changes of this account are pushed too"];
+    for (const change of session) {
+      const label = change.job ? unconfirmed(change) : change.title;
+      const where = await relation(change.folder);
+      if (where === "included") changes.push(label);
+      if (where === "above") notes.push(`May be pushed too: ${label}`);
+    }
+    return { changes: changes.length ? changes : ["No changes from this session"], notes, approved: [] };
+  };
+
   planTool(
     "plan_push",
     "Plan Push",
@@ -436,37 +519,39 @@ export function registerWriteTools(context: Context, plans: Plans): void {
     { folders: z.array(z.string()).min(1).max(10), description: z.string().min(5).max(255).describe("Why, with the ticket number if there is one. Saved in the version history.") },
     async ({ folders, description: text }) => {
       const targets = [...new Set(await Promise.all(folders.map(async (input) => (await container(input)).folder)))];
-      const versions = async () => JSON.stringify(await client.list("/config/operations/v1/config-versions/running"));
-      const before = await versions();
       await plans.settlePushes(client);
       const unpushed = plans.unpushed();
       const covered = new Set((await Promise.all(targets.map((target) => locations.subtree(target)))).flatMap((tree) => [...tree]));
-      const above = await Promise.all(
-        unpushed.map(async ({ folder: changed }) => {
-          const tree = await locations.subtree(changed);
-          return !covered.has(changed) && targets.some((target) => tree.has(target));
-        }),
-      );
-      const label = ({ title, job }: Change) => (job ? `${title} (push job ${job} started earlier, success not confirmed)` : title);
-      const included = unpushed.filter((change) => covered.has(change.folder)).map(label);
-      const others = unpushed.flatMap((change, index) =>
-        covered.has(change.folder) ? [] : [`${above[index] ? "in a parent folder, may be pushed too" : "not in the chosen folders"}: ${label(change)}`],
-      );
+      // Only the firewalls of this push: others are often pushed at the same time by someone else.
+      const versions = async () => {
+        const running = await client.list("/config/operations/v1/config-versions/running");
+        return JSON.stringify(running.filter(({ device }) => covered.has(String(device))));
+      };
+      const before = await versions();
+      const relation = async (changed: string): Promise<"included" | "above" | "outside"> => {
+        if (covered.has(changed)) return "included";
+        const tree = await locations.subtree(changed);
+        return targets.some((target) => tree.has(target)) ? "above" : "outside";
+      };
+      const { changes, notes, approved } = (await fromScm(relation, unpushed)) ?? (await fromSession(relation, unpushed));
+      const listed = JSON.stringify([changes, notes, approved]);
       return {
         title: `PUSH to firewalls in ${targets.join(", ")}`,
-        changes: included.length ? included : ["No changes from this session"],
+        changes: [...changes, `Push description: ${JSON.stringify(text)}`],
         impact: await Promise.all(targets.map(reach)),
-        warnings: ["CHANGES LIVE TRAFFIC", "Includes earlier unpushed changes of this service account", `Push description: ${JSON.stringify(text)}`, ...others],
+        warnings: ["CHANGES LIVE TRAFFIC", ...notes],
+        tooLarge: "Review and push it in SCM, or choose fewer folders.",
         verify: async () => {
-          if (JSON.stringify(plans.unpushed()) !== JSON.stringify(unpushed)) {
-            throw new Error("Other changes were made after this push was planned, so the user hasn't seen them. Nothing was pushed; create a new plan.");
+          const now = (await fromScm(relation, plans.unpushed())) ?? (await fromSession(relation, plans.unpushed()));
+          if (JSON.stringify(plans.unpushed()) !== JSON.stringify(unpushed) || JSON.stringify([now.changes, now.notes, now.approved]) !== listed) {
+            throw new Error("The list of changes is no longer the one the user approved. Nothing was pushed; create a new plan.");
           }
-          if ((await versions()) !== before) throw new Error("Someone pushed a configuration after the plan was made. Nothing was pushed; create a new plan.");
+          if ((await versions()) !== before) throw new Error("Someone pushed a configuration to these firewalls after the plan was made. Nothing was pushed; create a new plan.");
         },
         run: async (writer) => {
           const result = await writer.push(targets, text);
           plans.markPushing([...covered], String(result.job_id ?? "unknown"));
-          return { ...result, next: "Follow get_job and its child jobs in list_jobs: a push to a firewall can fail while the parent job reports OK. Then compare get_running_versions." };
+          return { ...result, next: "Call get_push_result with this job_id until its state is no longer running, and tell the user the result for every firewall." };
         },
       };
     },
