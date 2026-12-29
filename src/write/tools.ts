@@ -18,6 +18,14 @@ const LABELS: Record<Resource, string> = { address: "address", "address-group": 
 
 const HUGE = "Covers (almost) every address: rules that use it become open";
 const dynamicWarning = (names: string[]) => (names.length ? [`Members of dynamic groups not checked: ${names.join(", ")}`] : []);
+const dynamicUse = (names: string[]) => (names.length ? [`May also be used through dynamic groups (not checked): ${names.join(", ")}`] : []);
+const tagsOf = (item: Item): string[] => (Array.isArray(item.tag) ? item.tag.map(String) : []);
+/** Whether a dynamic group could contain an object with these tags. Filters are not evaluated, so this errs on the side of yes. */
+const mayMatch = (group: Item, tags: string[]) => {
+  if (group.dynamic === undefined) return false;
+  const filter = (group.dynamic as { filter?: unknown } | null)?.filter;
+  return typeof filter !== "string" || /\bnot\b/i.test(filter) || tags.some((tag) => filter.includes(tag));
+};
 const NOT_LIVE = "Not live until a push";
 const name = z.string().min(1).max(63);
 const NEW_NAME = /^[A-Za-z0-9_][A-Za-z0-9 _.-]*$/;
@@ -104,19 +112,33 @@ export function registerWriteTools(context: Context, plans: Plans): void {
     if (unknown.length) throw new Error(`Not defined in ${target} or its parents: ${unknown.join(", ")}. Create them first or fix the names.`);
   };
 
-  /** Groups and rules that use an object, in its folder and every folder that inherits it. */
-  const usage = async (wanted: string, target: string) => {
+  /**
+   * Groups and rules that use an object, in its folder and every folder that inherits it.
+   * `dynamic` are groups that may contain it through `tags` (its own, before and after the change).
+   */
+  const usage = async (wanted: string, target: string, tags: string[], scanRules = true) => {
     const groups = new Set<string>();
+    const dynamic = new Set<string>();
     const rules = new Map<string, string>();
     // One folder at a time: a high-level folder has many below it.
     for (const child of await locations.foldersUnder(target)) {
-      const names = withParentGroups(new Set([wanted]), await client.list(OBJECTS["address-groups"], { folder: child }));
+      const all = await client.list(OBJECTS["address-groups"], { folder: child });
+      const names = withParentGroups(new Set([wanted]), all);
       for (const entry of names) if (entry !== wanted) groups.add(entry);
+      // Tags of groups that contain the object count as well, so repeat until no group is added.
+      for (let reached = names, size = 0; reached.size > size; ) {
+        size = reached.size;
+        const relevant = [...tags, ...all.filter((group) => reached.has(String(group.name))).flatMap(tagsOf)];
+        const matching = all.filter((group) => group.name !== wanted && mayMatch(group, relevant)).map((group) => String(group.name));
+        for (const entry of matching) dynamic.add(entry);
+        reached = withParentGroups(new Set([...reached, ...matching]), all);
+      }
+      if (!scanRules) continue;
       for (const rule of await rulesUsing(client, { folder: child }, names)) {
         rules.set(JSON.stringify([rule.rulebase, rule.folder, rule.rule]), `${rule.rulebase} rule ${rule.rule}`);
       }
     }
-    return { groups: [...groups], rules: [...rules.values()] };
+    return { groups: [...groups], rules: [...rules.values()], warnings: dynamicUse([...dynamic]) };
   };
   const summary = (items: string[]) => `${items.slice(0, 8).join(", ")}${items.length > 8 ? ` and ${items.length - 8} more` : ""}`;
 
@@ -134,16 +156,19 @@ export function registerWriteTools(context: Context, plans: Plans): void {
 
     if (verb === "create") {
       if (!NEW_NAME.test(wanted)) throw new Error("A new name may contain only letters, digits, spaces and _ . -");
+      if (resource !== "security-rule" && isLiteral(wanted)) throw new Error("A name that looks like an IP address is misleading in rules. Choose another one.");
       await absent(resource, wanted, target);
       const body = { name: wanted, folder: target, ...fields };
       const title = `Create ${label} ${JSON.stringify(wanted)} in ${target}`;
       const where = options.place && placementText(options.place);
+      // No rule can use an item that does not exist yet.
+      const joins = resource === "security-rule" ? [] : (await usage(wanted, target, tagsOf(body), false)).warnings;
       return {
         title,
         folder: target,
         changes: [...describe(body), ...(options.position ? [`Section: ${options.position}-rules`] : []), ...(where ? [`Place: ${where}`] : [])],
         impact,
-        warnings: (await options.warnings?.(body, target)) ?? [],
+        warnings: [...((await options.warnings?.(body, target)) ?? []), ...joins],
         verify: () => absent(resource, wanted, target),
         run: async (writer) => {
           const created = await writer.create(resource, body, options.position);
@@ -162,8 +187,10 @@ export function registerWriteTools(context: Context, plans: Plans): void {
     const { item } = await own(resource, wanted, target);
     const id = String(item.id);
     if (verb === "delete") {
+      let leaves: string[] = [];
       if (resource !== "security-rule") {
-        const { groups, rules } = await usage(wanted, target);
+        const { groups, rules, warnings } = await usage(wanted, target, tagsOf(item));
+        leaves = warnings;
         const users = [...groups.map((entry) => `group ${entry}`), ...rules];
         if (users.length) throw new Error(`"${wanted}" is still used by: ${summary(users)}.`);
       }
@@ -174,7 +201,7 @@ export function registerWriteTools(context: Context, plans: Plans): void {
         folder: target,
         changes: describe(shown).map((line, index) => (index === 0 ? `Will be lost: ${line}` : line)),
         impact,
-        warnings: [],
+        warnings: leaves,
         verify: unchanged(resource, item),
         run: (writer) => writer.remove(resource, id),
       };
@@ -186,16 +213,19 @@ export function registerWriteTools(context: Context, plans: Plans): void {
     const changes = diff(before, body);
     if (!changes.length) throw new Error("This update would change nothing.");
     const title = `Update ${label} ${JSON.stringify(wanted)} in ${target}`;
+    let joins: string[] = [];
     if (resource !== "security-rule") {
-      const { rules } = await usage(wanted, target);
-      impact.push(rules.length ? `Used by ${rules.length} rules: ${summary(rules)}` : "Not used by any rule");
+      const { rules, warnings } = await usage(wanted, target, [...tagsOf(item), ...tagsOf(body)]);
+      joins = warnings;
+      const none = warnings.length ? "No direct use in rules" : "Not used by any rule";
+      impact.push(rules.length ? `Used by ${rules.length} rules: ${summary(rules)}` : none);
     }
     return {
       title,
       folder: target,
       changes,
       impact,
-      warnings: (await options.warnings?.(body, target)) ?? [],
+      warnings: [...((await options.warnings?.(body, target)) ?? []), ...joins],
       verify: unchanged(resource, item),
       run: async (writer) => {
         await writer.update(resource, id, body);
@@ -208,8 +238,7 @@ export function registerWriteTools(context: Context, plans: Plans): void {
   /** Whether `values` cover (almost) every address, directly or through objects and groups, and which dynamic groups they use. */
   const openAddresses = async (values: unknown, target: string): Promise<{ open: boolean; dynamic: string[] }> => {
     const list = Array.isArray(values) ? values.map(String) : [];
-    const literal = list.some((value) => value === "any" || (isLiteral(value) && isHuge(value)));
-    if (list.every((value) => value === "any" || isLiteral(value))) return { open: literal, dynamic: [] };
+    if (list.every((value) => value === "any")) return { open: list.length > 0, dynamic: [] };
     const [addresses, groups] = await Promise.all(
       (["addresses", "address-groups"] as const).map((type) => client.list(OBJECTS[type], { folder: target })),
     );
@@ -217,7 +246,10 @@ export function registerWriteTools(context: Context, plans: Plans): void {
     const containing = (items: Item[]) => withParentGroups(new Set(items.map((item) => String(item.name))), groups);
     const open = containing(huge);
     const dynamic = containing(groups.filter((group) => group.dynamic !== undefined));
-    return { open: literal || list.some((value) => open.has(value)), dynamic: list.filter((value) => dynamic.has(value)) };
+    // An object may be named like an address; then its value counts, not its name.
+    const named = new Set([...addresses, ...groups].map((item) => item.name));
+    const isOpen = (value: string) => value === "any" || (named.has(value) ? open.has(value) : isLiteral(value) && isHuge(value));
+    return { open: list.some(isOpen), dynamic: list.filter((value) => dynamic.has(value)) };
   };
 
   planTool(
@@ -239,10 +271,8 @@ export function registerWriteTools(context: Context, plans: Plans): void {
       return draft("address", verb, wanted, target, defined({ ...value, description: text, tag }), {
         // A new value may be of a different type, so the old one has to go.
         replaces: count ? ["ip_netmask", "ip_range", "ip_wildcard", "fqdn"] : [],
-        warnings: async (after) => [
-          ...([after.ip_netmask, after.ip_range, after.ip_wildcard].some((entry) => typeof entry === "string" && isHuge(entry)) ? [HUGE] : []),
-          ...(tag ? ["Tags can move this address into or out of dynamic groups"] : []),
-        ],
+        warnings: async (after) =>
+          [after.ip_netmask, after.ip_range, after.ip_wildcard].some((entry) => typeof entry === "string" && isHuge(entry)) ? [HUGE] : [],
       });
     },
   );
