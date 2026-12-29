@@ -11,7 +11,7 @@ let prompt = "";
 client.setRequestHandler(ElicitRequestSchema, async ({ params }) => {
   // Page through, but never accept the last page: that is the one that makes the change.
   prompt += `${params.message}\n`;
-  return params.message.includes("Accept = next]") ? { action: "accept", content: {} } : { action: "decline" };
+  return /^▶ \[\d+\/\d+, Accept = next\] /.test(params.message) ? { action: "accept", content: {} } : { action: "decline" };
 });
 await client.connect(
   new StdioClientTransport({ command: process.execPath, args: [process.env.SMOKE_SERVER ?? "dist/index.js"], env: { ...process.env, SCM_ALLOW_WRITE: "true" } }),

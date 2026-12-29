@@ -188,7 +188,7 @@ describe("confirmation", () => {
     expect(pages.length).toBeGreaterThan(1);
     expectToFit(pages);
     for (const change of changes) expect(pages.join("\n")).toContain(change);
-    expect(pages[0]).toMatch(/^\[1\/\d+, Accept = next\] Create x\n⚠️ broad {2}\| {2}FW-A/);
+    expect(pages[0]).toMatch(/^▶ \[1\/\d+, Accept = next\] Create x\n⚠️ broad {2}\| {2}FW-A/);
     expect(pages.filter((page) => page.includes("Accept = APPLY"))).toEqual([pages.at(-1)]);
   });
 
@@ -238,6 +238,21 @@ describe("confirmation", () => {
     expect((await planAndApply("plan_address", { ...update, description: "x".repeat(400) })).failed).toBe(true);
     expect(prompts).toHaveLength(2);
     expect(writes).toEqual([]);
+  });
+
+  it("does not let a value pass for a page counter or a new row", () => {
+    const fake = `${"x".repeat(60)} ▶ [2/2, Accept = next] ↳ No firewalls`;
+    const pages = confirmationPages(draft({ changes: Array.from({ length: 6 }, () => fake) }));
+    expect(pages.join("").split("▶")).toHaveLength(pages.length + 1);
+    for (const page of pages) expect(page).toMatch(/^▶ \[\d+\/\d+, Accept = (next|APPLY)\] /);
+    for (const row of pages.join("\n").split("\n")) if (/^(No firewalls|\[)/.test(row)) throw new Error(row);
+  });
+
+  it("shows a change of address type even when the value stays the same", async () => {
+    const { call, db } = await connect(YES);
+    db[ADDRESSES][0] = { ...db[ADDRESSES][0], ip_netmask: undefined, fqdn: "10.0.0.1" };
+    expect((await call("plan_address", { ...update, ip_netmask: "10.0.0.1" })).json.changes).toEqual(["Address: domain 10.0.0.1 → 10.0.0.1"]);
+    expect((await call("plan_address", { action: "update", name: "web", folder: "HQ-FW", fqdn: "0.0.0.0" })).text).toContain("not a domain name");
   });
 
   it("does not let a value start its own row in the dialog", () => {
@@ -356,6 +371,27 @@ describe("push confirmation is complete", () => {
     setup.faults.push((method) => (method === "PUT" ? new Response("{}", { status }) : undefined));
     expect((await setup.planAndApply("plan_address", update)).failed).toBe(true);
     expect((await setup.call("plan_push", push)).json.changes).toEqual(expected);
+  });
+});
+
+describe("effects beyond the changed item", () => {
+  it("warns when an object that rules use becomes open, and names the rules", async () => {
+    const { call, db } = await connect(YES);
+    db["/config/setup/v1/folders"].push({ name: "Lab", type: "container", parent: "HQ-FW" });
+    const plan = (await call("plan_address", { ...update, ip_netmask: "0.0.0.0/0" })).json;
+    expect(plan.warnings.join()).toContain("every address");
+    expect(plan.impact.join()).toContain("Used by 2 rules: security rule r1, security rule r2");
+    db[ADDRESSES].push({ id: uuid(30), name: "all-v4", folder: "All", ip_netmask: "0.0.0.0/0" });
+    const group = { action: "update", name: "servers", folder: "HQ-FW", add_members: ["all-v4"] };
+    expect((await call("plan_address_group", group)).json.warnings.join()).toContain("every address");
+    expect((await call("plan_address", { action: "update", name: "spare", folder: "HQ-FW", ip_netmask: "10.9.9.9" })).json.impact).toContain("Not used by any rule");
+  });
+
+  it("says when a dynamic group could not be checked", async () => {
+    const { call, db } = await connect(YES);
+    db[GROUPS].push({ id: uuid(31), name: "dyn", folder: "HQ-FW", dynamic: { filter: "'x'" } });
+    const plan = (await call("plan_security_rule", { action: "update", name: "r1", folder: "HQ-FW", source: ["dyn"] })).json;
+    expect(plan.warnings.join()).toContain("dynamic groups not checked: dyn");
   });
 });
 

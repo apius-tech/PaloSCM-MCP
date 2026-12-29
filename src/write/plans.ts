@@ -40,6 +40,10 @@ const MAX_PAGES = 12;
 const width = (text: string) => [...text].reduce((sum, char) => sum + (char.codePointAt(0)! >= 0x1100 ? 2 : 1), 0);
 
 const SEPARATOR = "  |  ";
+// Reserved for the server: removed from everything that comes from SCM or the model, so no value
+// can pass for a page counter or for the start of a row.
+const COUNTER = "▶";
+const CONTINUED = "↳ ";
 
 /** Lays facts out in rows, breaking at spaces. The first row of each page leaves `reserved` columns for the counter. */
 function layout(facts: string[], reserved: number): string[] {
@@ -54,9 +58,9 @@ function layout(facts: string[], reserved: number): string[] {
     }
     rows.push("");
     for (const word of fact.split(/(?<= )/)) {
-      if (rows.at(-1) && !fits(word.trimEnd())) rows.push("");
+      if (rows.at(-1) !== "" && rows.at(-1) !== CONTINUED && !fits(word.trimEnd())) rows.push(CONTINUED);
       for (const char of word) {
-        if (!fits(char.trim())) rows.push("");
+        if (!fits(char.trim())) rows.push(CONTINUED);
         rows[rows.length - 1] += char;
       }
     }
@@ -69,18 +73,18 @@ function layout(facts: string[], reserved: number): string[] {
  * never from what the model says about it. Warnings and affected firewalls come first.
  */
 export function confirmationPages({ title, changes, impact, warnings }: Draft): string[] {
-  const safe = (text: string) => text.replace(/\s*[\r\n\u2028\u2029]+\s*/g, " ⏎ ").replace(/[\p{Cc}\p{Cf}]/gu, "");
+  const safe = (text: string) => text.replace(/\s*[\r\n\u2028\u2029]+\s*/g, " ⏎ ").replace(/[\p{Cc}\p{Cf}▶↳]/gu, "");
   const facts = [safe(title), ...warnings.map((line) => `⚠️ ${safe(line)}`), ...impact.map(safe), ...changes.map(safe)];
 
   const single = layout(facts, 0);
   if (single.length <= ROWS) return [single.join("\n")];
 
-  const rows = layout(facts, "[12/12, Accept = APPLY] ".length);
+  const rows = layout(facts, width("▶ [12/12, Accept = APPLY] "));
   const count = Math.ceil(rows.length / ROWS);
   if (count > MAX_PAGES) throw new Error("This change is too large to review in a dialog. Nothing was changed; split it into smaller ones.");
   return Array.from({ length: count }, (_, index) => {
     const step = index === count - 1 ? "Accept = APPLY" : "Accept = next";
-    return `[${index + 1}/${count}, ${step}] ${rows.slice(index * ROWS, (index + 1) * ROWS).join("\n")}`;
+    return `${COUNTER} [${index + 1}/${count}, ${step}] ${rows.slice(index * ROWS, (index + 1) * ROWS).join("\n")}`;
   });
 }
 

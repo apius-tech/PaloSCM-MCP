@@ -46,6 +46,13 @@ export class Locations {
     return below;
   }
 
+  /** Folders (not firewalls) in the subtree, starting with the folder itself. */
+  async foldersUnder(folder: string): Promise<string[]> {
+    const [below, { folders }] = await Promise.all([this.subtree(folder), this.load()]);
+    const firewalls = new Set(folders.filter(({ type }) => type === "on-prem").map(({ name }) => String(name)));
+    return [...below].filter((name) => !firewalls.has(name));
+  }
+
   /** Firewalls that inherit configuration from this folder, at any depth. */
   async firewallsUnder(folder: string): Promise<string[]> {
     const [below, { devices }] = await Promise.all([this.subtree(folder), this.load()]);

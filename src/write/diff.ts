@@ -31,12 +31,22 @@ const ORDER = [...new Set(Object.values(LABELS))];
 /** Already in the title, or internal to SCM. An update never changes them. */
 const HIDDEN = new Set(["id", "name", "folder", "position", "policy_type"]);
 
+/** Address types share a label, so the value has to say which one it is. */
+const ADDRESS_KINDS: Record<string, string> = { ip_netmask: "", ip_range: "range ", ip_wildcard: "wildcard ", fqdn: "domain " };
+
+interface Typed {
+  kind: string;
+  value: unknown;
+}
+const isTyped = (value: unknown): value is Typed => typeof value === "object" && value !== null && "kind" in value && "value" in value;
+
 type View = Map<string, unknown>;
 
 function view(item: Item): View {
   const entries = Object.entries(item)
     .filter(([key, value]) => !HIDDEN.has(key) && value !== undefined)
     .map(([key, value]): [string, unknown] => {
+      if (key in ADDRESS_KINDS) return [LABELS[key], { kind: ADDRESS_KINDS[key], value } satisfies Typed];
       const group = (value as { group?: unknown } | null)?.group;
       return [LABELS[key] ?? key, key === "profile_setting" && Array.isArray(group) ? group : value];
     });
@@ -47,6 +57,7 @@ function view(item: Item): View {
 function show(value: unknown): string {
   if (value === undefined) return "none";
   if (typeof value === "boolean") return value ? "yes" : "no";
+  if (isTyped(value)) return value.kind + show(value.value);
   if (Array.isArray(value)) return value.length ? value.map(show).join(", ") : "none";
   // Quote free text so it can't pass for another part of the approval dialog.
   return typeof value === "string" && /^[\w.:/$-]+$/.test(value) ? value : JSON.stringify(value);

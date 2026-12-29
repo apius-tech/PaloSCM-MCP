@@ -75,6 +75,15 @@ describe("ScmClient", () => {
     });
   });
 
+  it("masks lists and objects below a secret name, and secret headers", async () => {
+    const { client } = setup(() =>
+      json({ passwords: ["a", "b"], api_key: "c", credentials: { user: "u", pin: 1 }, headers: [{ name: "X-Api-Key", value: "d" }, { name: "Accept", value: "e" }] }),
+    );
+    expect(await client.get("/config/a")).toEqual({
+      passwords: ["***", "***"], api_key: "***", credentials: { user: "***", pin: "***" }, headers: [{ name: "X-Api-Key", value: "***" }, { name: "Accept", value: "e" }],
+    }); // prettier-ignore
+  });
+
   it("can log in after the secret store was locked", async () => {
     vi.stubGlobal("fetch", async (url: URL | string) => (String(url).includes("auth.apps") ? token() : json({ ok: 1 })));
     const loader = vi.fn().mockRejectedValueOnce(new Error("locked")).mockImplementation(load);
