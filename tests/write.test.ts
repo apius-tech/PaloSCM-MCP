@@ -387,6 +387,41 @@ describe("effects beyond the changed item", () => {
     expect((await call("plan_address", { action: "update", name: "spare", folder: "HQ-FW", ip_netmask: "10.9.9.9" })).json.impact).toContain("Not used by any rule");
   });
 
+  it("never calls an object unused when a dynamic group may contain it", async () => {
+    const { call, db } = await connect(YES);
+    db[GROUPS].push({ id: uuid(32), name: "dyn", folder: "HQ-FW", dynamic: { filter: "'prod' and 'web'" } });
+    const spare = { action: "update", name: "spare", folder: "HQ-FW" };
+    const plan = async (args: Record<string, unknown>) => (await call("plan_address", args)).json;
+    // Untagged: the filter can't match.
+    expect((await plan({ ...spare, ip_netmask: "10.9.9.9" })).impact).toContain("Not used by any rule");
+    // Tag added by this change.
+    expect((await plan({ ...spare, tag: ["prod"] })).warnings.join()).toContain("dynamic groups (not checked): dyn");
+    // Tag already there, and not part of the request.
+    db[ADDRESSES][1] = { ...db[ADDRESSES][1], tag: ["prod"] };
+    const tagged = await plan({ ...spare, ip_netmask: "10.9.9.9" });
+    expect(tagged.warnings.join()).toContain("(not checked): dyn");
+    expect(tagged.impact).toContain("No direct use in rules");
+    expect((await plan({ action: "delete", name: "spare", folder: "HQ-FW" })).warnings.join()).toContain("(not checked): dyn");
+    expect((await plan({ action: "create", name: "new", folder: "HQ-FW", ip_netmask: "10.1.1.1", tag: ["web"] })).warnings.join()).toContain("(not checked): dyn");
+    // The tag of a group that contains the object.
+    db[GROUPS][0] = { ...db[GROUPS][0], tag: ["prod"] };
+    expect((await plan({ ...update, ip_netmask: "10.9.9.9" })).warnings.join()).toContain("(not checked): dyn");
+  });
+
+  it("counts negated filters even for untagged objects", async () => {
+    const { call, db } = await connect(YES);
+    db[GROUPS].push({ id: uuid(33), name: "rest", folder: "HQ-FW", dynamic: { filter: "not 'prod'" } });
+    expect((await call("plan_address", { action: "delete", name: "spare", folder: "HQ-FW" })).json.warnings.join()).toContain("(not checked): rest");
+  });
+
+  it("goes by an object's value when its name looks like an address", async () => {
+    const { call, db } = await connect(YES);
+    db[ADDRESSES].push({ id: uuid(34), name: "10.0.0.5", folder: "HQ-FW", ip_netmask: "0.0.0.0/0" });
+    const plan = (await call("plan_security_rule", { action: "update", name: "r1", folder: "HQ-FW", source: ["10.0.0.5"], destination: ["any"] })).json;
+    expect(plan.warnings.join()).toMatch(/Very broad.*source, destination/);
+    expect((await call("plan_address", { action: "create", name: "10.0.0.6", folder: "HQ-FW", ip_netmask: "10.0.0.6" })).text).toContain("looks like an IP address");
+  });
+
   it("says when a dynamic group could not be checked", async () => {
     const { call, db } = await connect(YES);
     db[GROUPS].push({ id: uuid(31), name: "dyn", folder: "HQ-FW", dynamic: { filter: "'x'" } });
