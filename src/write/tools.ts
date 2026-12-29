@@ -195,7 +195,7 @@ export function registerWriteTools(context: Context, plans: Plans): void {
     wanted: string,
     target: string,
     fields: Item,
-    options: { replaces?: string[]; warnings?: (after: Item, target: string) => Promise<string[]>; position?: "pre" | "post"; place?: Placement } = {},
+    options: { replaces?: string[]; warnings?: (after: Item, target: string) => Promise<string[]>; position?: "pre" | "post"; place?: Placement; current?: Item } = {},
   ): Promise<Draft> => {
     const label = LABELS[resource];
     const impact = [await reach(target), NOT_LIVE];
@@ -230,7 +230,8 @@ export function registerWriteTools(context: Context, plans: Plans): void {
       };
     }
 
-    const { item } = await own(resource, wanted, target);
+    // `current` is what `fields` were derived from. Reading it again here could hide someone else's edit in between.
+    const item = options.current ?? (await own(resource, wanted, target)).item;
     const id = String(item.id);
     if (verb === "delete") {
       let leaves: string[] = [];
@@ -304,20 +305,21 @@ export function registerWriteTools(context: Context, plans: Plans): void {
     field: "static" | "members",
     args: { action: z.infer<typeof action>; name: string; members?: string[]; add_members?: string[]; remove_members?: string[] },
     target: string,
-  ): Promise<string[] | undefined> => {
+  ): Promise<{ list?: string[]; current?: Item }> => {
     const { action: verb, name: wanted, members, add_members, remove_members } = args;
     if (!add_members && !remove_members) {
       if (verb === "create" && !members) throw new Error("A new group needs members.");
-      return members;
+      return { list: members };
     }
     if (verb !== "update" || members) throw new Error("add_members/remove_members work only with action=update and without members.");
-    const current = (await own(resource, wanted, target)).item[field];
+    const { item } = await own(resource, wanted, target);
+    const current = item[field];
     if (!Array.isArray(current)) throw new Error(`"${wanted}" is a dynamic group; its members come from tags.`);
     const missing = (remove_members ?? []).filter((member) => !current.includes(member));
     if (missing.length) throw new Error(`Not members of "${wanted}": ${missing.join(", ")}.`);
     const list = [...new Set([...current, ...(add_members ?? [])])].filter((member) => !remove_members?.includes(member));
     if (!list.length) throw new Error("A group can't be left empty.");
-    return list;
+    return { list, current: item };
   };
 
   const serviceLists = (target: string) =>
@@ -380,10 +382,11 @@ export function registerWriteTools(context: Context, plans: Plans): void {
     },
     async ({ action: verb, name: wanted, folder: input, members, add_members, remove_members, description: text, tag }) => {
       const target = (await container(input)).folder;
-      const list = await memberList("address-group", "static", { action: verb, name: wanted, members, add_members, remove_members }, target);
+      const { list, current } = await memberList("address-group", "static", { action: verb, name: wanted, members, add_members, remove_members }, target);
       if (list?.includes("any")) throw new Error('"any" can\'t be a group member.');
       if (verb !== "delete") await requireAddresses(add_members ?? members ?? [], target);
       return draft("address-group", verb, wanted, target, defined({ static: list, description: text, tag }), {
+        current,
         replaces: list ? ["dynamic"] : [],
         warnings: async (after) => {
           const { open, dynamic } = await openAddresses(after.static, target);
@@ -405,8 +408,10 @@ export function registerWriteTools(context: Context, plans: Plans): void {
       }
       if (verb === "create" && (!protocol || !port)) throw new Error("A new service needs protocol and port.");
       let nested: Item | undefined;
+      let item: Item | undefined;
       if (verb !== "delete" && (protocol || port || source_port)) {
-        const current = verb === "update" ? ((await own("service", wanted, target)).item.protocol as Record<string, Item> | undefined) : undefined;
+        if (verb === "update") ({ item } = await own("service", wanted, target));
+        const current = item?.protocol as Record<string, Item> | undefined;
         const kind = protocol ?? Object.keys(current ?? {})[0];
         if (!kind) throw new Error("Give the protocol: tcp or udp.");
         // Ports carry over when only the protocol changes; its timeouts don't, they differ between tcp and udp.
@@ -414,6 +419,7 @@ export function registerWriteTools(context: Context, plans: Plans): void {
         nested = { [kind]: defined({ ...ports, ...(current?.[kind] ? { override } : {}), ...defined({ port, source_port }) }) };
       }
       return draft("service", verb, wanted, target, defined({ protocol: nested, description: text, tag }), {
+        current: item,
         warnings: async (after) => (isWideService(after) ? [WIDE] : []),
       });
     },
@@ -426,11 +432,12 @@ export function registerWriteTools(context: Context, plans: Plans): void {
     { action, name, folder, members: names.optional(), add_members: names.optional(), remove_members: names.optional(), tag: tags },
     async ({ action: verb, name: wanted, folder: input, members, add_members, remove_members, tag }) => {
       const target = (await container(input)).folder;
-      const list = await memberList("service-group", "members", { action: verb, name: wanted, members, add_members, remove_members }, target);
+      const { list, current } = await memberList("service-group", "members", { action: verb, name: wanted, members, add_members, remove_members }, target);
       if (list?.some((member) => member === "any" || member === "application-default")) throw new Error('"any" and "application-default" can\'t be group members.');
       if (list?.includes(wanted)) throw new Error("A group can't contain itself.");
       if (verb !== "delete") await requireServices(add_members ?? members ?? [], target);
       return draft("service-group", verb, wanted, target, defined({ members: list, tag }), {
+        current,
         warnings: async (after) => ((await openServices(after.members, target)) ? [WIDE] : []),
       });
     },

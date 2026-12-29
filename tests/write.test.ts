@@ -50,7 +50,10 @@ function fakeScm() {
     const body = init.body ? (JSON.parse(String(init.body)) as Item) : undefined;
     const [, base, id] = /^(.*?)(?:\/([0-9a-f-]{36}))?$/.exec(url.pathname)!;
     const fault = () => faults.map((check) => check(String(init.method), url.pathname)).find(Boolean);
-    if (init.method === "GET" && fault()) return fault()!;
+    if (init.method === "GET") {
+      const broken = fault();
+      if (broken) return broken;
+    }
     if (init.method !== "GET") {
       writes.push({ method: String(init.method), path: url.pathname, body, query: url.search });
       if (init.method === "POST" && db[base]) {
@@ -607,6 +610,28 @@ describe("services and tags", () => {
     db[GROUPS].pop();
     db[RULES][1].tag = ["prod"];
     expect((await call("plan_tag", remove)).text).toContain("security rule r2");
+  });
+
+  it.each([
+    ["plan_service", { name: "tcp-1", source_port: "6" }, SERVICES, 0, { protocol: { tcp: { port: "9", source_port: "5" } } }],
+    ["plan_service_group", { name: "mail", add_members: ["web"] }, SERVICE_GROUPS, 0, { members: ["tcp-1", "all-tcp"] }],
+    ["plan_address_group", { name: "servers", add_members: ["spare"] }, GROUPS, 0, { static: ["web", "shared"] }],
+  ])("%s never undoes an edit made while it was planning", async (tool, args, path, index, edit) => {
+    const { call, db, faults, writes } = await withServices();
+    // Someone else changes the item right after the plan has read it for the first time.
+    faults.push((method, requested) => {
+      const item = db[path][index];
+      if (method === "GET" && requested === `${path}/${item.id}`) {
+        faults.length = 0;
+        const before = new Response(JSON.stringify(item));
+        db[path][index] = { ...item, ...edit };
+        return before;
+      }
+      return undefined;
+    });
+    const { plan_id } = (await call(tool, { action: "update", ...at, ...args })).json;
+    expect((await call("apply_plan", { plan_id })).text).toContain("changed in SCM after the plan");
+    expect(writes).toEqual([]);
   });
 
   it("finds the only use of an object in any kind of rule", async () => {
