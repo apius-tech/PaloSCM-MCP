@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # Publishes updates merged by dependabot-auto-merge.yml, and notices new advisories.
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -52,7 +56,7 @@ jobs:
   # Has a write token, so it installs and runs nothing from npm: it only publishes what `test` built.
   publish:
     needs: test
-    if: github.event_name == 'push'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: write
