@@ -20,7 +20,7 @@ MCP server for Strata Cloud Manager, read-only unless `SCM_ALLOW_WRITE=true`. Ty
 - `total` is wrong on some endpoints (config versions report the page size).
 - Incidents need the right `X-PANW-Region`; a wrong region gives an empty list, and an unknown filter property is ignored. Expose filters only as enums.
 - Config Cleanup calls the SCM manager `SCM`, Policy Optimizer calls it `cloud_managed`. Both match only rules defined directly in `location` and answer an unknown one with an empty list.
-- A push job (`CommitAndPush`) reports OK even when a firewall failed. Only its child jobs (`CommitAll`, by `parent_id`) show the real result.
+- A push job (`CommitAndPush`) reports OK even when a firewall failed. Only its child jobs (`CommitAll`, by `parent_id`) show the real result. `config-versions/running` already names the new version while the firewall is still committing.
 - Policy Optimizer's list always reports `recommendation_count: 0`; only the per-rule endpoint has the real recommendations.
 - Pending changes are not in the public API. `src/api/pending.ts` reads them from the undocumented API of the web panel (`paas-N.prod.<region>.panorama.paloaltonetworks.com`), which accepts service accounts. It answers an unknown version with the latest one, and no changes with the text `No changes found`. Any surprise must stay an error, never an empty list.
 - `config-versions` and rules describe the candidate or pushed SCM configuration, not local settings on the firewall.

@@ -2,7 +2,7 @@
 
 ## 2.3.0
 
-The push approval shows what SCM will really send, including changes from earlier sessions, instead of only what this server changed itself. If SCM doesn't say, the dialog does. New tool `list_pending_changes`. Needs `SCM_REGION`.
+The push approval shows what SCM will really send, including changes from earlier sessions, instead of only what this server changed itself. If SCM doesn't say, the dialog does. New tools `list_pending_changes` (needs `SCM_REGION`) and `get_push_result`, which reports the result on every firewall.
 
 ## 2.2.2
 

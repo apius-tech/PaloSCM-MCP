@@ -63,7 +63,7 @@ async function connect(region: string | undefined = "de") {
 describe("tools", () => {
   it("are all marked read-only", async () => {
     const { tools } = await (await connect()).client.listTools();
-    expect(tools).toHaveLength(24);
+    expect(tools).toHaveLength(25);
     for (const tool of tools) {
       expect(tool.annotations?.readOnlyHint, tool.name).toBe(true);
       expect(tool.description, tool.name).toMatch(/^\[READ-ONLY\]/);

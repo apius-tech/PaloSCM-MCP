@@ -77,7 +77,7 @@ Then run `/plugin configure palo-scm@apius-palo-scm` in Claude Code.
 | `summarize_incidents`, `list_incidents`, `get_incident` | SCM incidents with remediation |
 | `get_zero_hit_rules` | rules without hits (Config Cleanup) |
 | `list_optimizable_rules`, `get_rule_recommendations` | broad rules and narrower proposals (Policy Optimizer) |
-| `list_pending_changes`, `list_jobs`, `get_job`, `list_config_versions`, `get_running_versions`, `list_local_config_versions` | changes not pushed yet, jobs, change history, versions on firewalls |
+| `list_pending_changes`, `get_push_result`, `list_jobs`, `get_job`, `list_config_versions`, `get_running_versions`, `list_local_config_versions` | changes not pushed yet, the result of a push on each firewall, jobs, change history, versions on firewalls |
 
 `location` is a folder or a firewall (hostname or serial number). Configuration is read from the **candidate**, so it can contain changes that haven't been pushed. Some tools need the matching SCM licence.
 

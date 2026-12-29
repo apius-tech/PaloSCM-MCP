@@ -6,6 +6,7 @@ import { ScmClient, type Item } from "../src/api/client.js";
 import { Transport } from "../src/api/transport.js";
 import { writeEnabled } from "../src/config.js";
 import { createServer } from "../src/server.js";
+import { pushResult } from "../src/tools/operations.js";
 import { describe as describeItem } from "../src/write/diff.js";
 import { confirmationPages } from "../src/write/plans.js";
 import { isHuge, parseAddress } from "../src/api/ip.js";
@@ -434,6 +435,36 @@ describe("pending changes from SCM", () => {
     expect(writes).toHaveLength(1);
   });
 
+  it.each([
+    ["another firewall", "999", false],
+    ["a firewall of this push", "111", true],
+  ])("after someone else's push to %s", async (_, device, refused) => {
+    const { call, db } = await withPanel({ answer: success({ entry: entry("web") }) });
+    const { plan_id } = (await call("plan_push", push)).json;
+    const running = "/config/operations/v1/config-versions/running";
+    db[running] = [...db[running].filter((item) => item.device !== device), { device, version: 2 }];
+    expect((await call("apply_plan", { plan_id })).failed).toBe(refused);
+  });
+
+  it("notices an object edited again after the approval was prepared", async () => {
+    const at = (timestamp: string) => success({ entry: [{ ...entry("web"), timestamp }] });
+    const state = { answer: at("10:00") };
+    const { call, writes } = await withPanel(state);
+    const { plan_id } = (await call("plan_push", push)).json;
+    state.answer = at("10:01");
+    expect((await call("apply_plan", { plan_id })).text).toContain("no longer the one the user approved");
+    expect(writes).toEqual([]);
+  });
+
+  it("does not hide changes made here that SCM leaves out or credits to someone else", async () => {
+    const state: { answer: unknown } = { answer: success("No changes found") };
+    const { call, planAndApply } = await withPanel(state);
+    await planAndApply("plan_address", update);
+    expect((await call("plan_push", push)).json.warnings.join()).toContain("SCM doesn't list as pending: 1");
+    state.answer = success({ entry: [entry("web", "HQ-FW", "someone@example.com", "edit")] });
+    expect((await call("plan_push", push)).json.warnings.join()).toContain('May be pushed too: edit address "web" in HQ-FW, changed here and then by someone@example.com');
+  });
+
   it("reports an empty list only when SCM says so", async () => {
     const { call } = await withPanel({ answer: success("No changes found") });
     expect((await call("list_pending_changes", {})).json).toEqual({ total: 0, items: [] });
@@ -453,6 +484,27 @@ describe("pending changes from SCM", () => {
     const { call, hosts } = await withPanel({ answer: success("No changes found") });
     await call("list_pending_changes", {});
     for (const host of hosts) expect(host).toMatch(/^paas-\d+\.prod\.de\.panorama\.paloaltonetworks\.com$/);
+  });
+});
+
+describe("push result", () => {
+  const job = (id: string, parent_id: string, status_str: string, result_str: string) => ({ id, parent_id, status_str, result_str, device_name: parent_id === "0" ? "" : "111" });
+  const main = job("7", "0", "FIN", "OK");
+
+  it.each([
+    ["the main job alone proves nothing", [main], "running"],
+    ["a firewall is still working", [main, job("8", "7", "FIN", "OK"), job("9", "7", "XFMPEND", "PEND")], "running"],
+    ["one firewall failed", [main, job("8", "7", "FIN", "OK"), job("9", "7", "PUSHFAIL", "FAIL")], "failed"],
+    ["every firewall succeeded", [main, job("8", "7", "FIN", "OK"), job("9", "7", "FIN", "OK")], "succeeded"],
+    ["the main job failed", [job("7", "0", "FIN", "FAIL")], "failed"],
+  ])("%s", (_, jobs, state) => expect(pushResult("7", jobs).state).toBe(state));
+
+  it("names the firewall and rejects the job of a single one", async () => {
+    const { call, db } = await connect(YES);
+    db["/config/operations/v1/jobs"] = [main, job("8", "7", "FIN", "OK")];
+    expect((await call("get_push_result", { job_id: "7" })).json).toMatchObject({ state: "succeeded", firewalls: [{ firewall: "FW-A" }] });
+    expect((await call("get_push_result", { job_id: "8" })).text).toContain("main job: 7");
+    expect((await call("get_push_result", { job_id: "99" })).text).toContain("No push job 99");
   });
 });
 
