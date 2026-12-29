@@ -1,0 +1,25 @@
+# AGENTS.md
+
+MCP server for Strata Cloud Manager, read-only unless `SCM_ALLOW_WRITE=true`. TypeScript, Node 22+, vitest. Commands: `npm run build`, `npm test`, `npm run typecheck`, `npm run build:plugin`.
+
+## Rules
+
+- `ScmClient` sends GET, plus POST only to the fixed read-only paths in `SEARCHES`. Never add another method or a free-form path to it.
+- Every write goes `plan_*` → `Plans.apply` → `ScmWriter`. Never call `ScmWriter` from anywhere else, never skip or pre-answer the elicitation, and build its text only from the plan. Clients cut long messages (Claude Code shows three lines), so keep the paging in `confirmationPages`.
+- `ScmWriter` changes only the resources in `WRITABLE`, never retries a change whose outcome is unknown, and always pushes with `admin` set to its own account.
+- Tool input never becomes part of an API path, except IDs validated by a strict pattern. Paths live in `src/api/resources.ts`.
+- Resolve every folder or firewall through `Locations`: SCM answers an unknown folder with an empty list, not an error.
+- This is a public repository: never commit real tenant data (TSG IDs, serials, hostnames, addresses, ticket numbers).
+- Automated live tests use a View Only account. Real writes happen only together with the user. Never print or commit secrets.
+- After adding a resource, run `scripts/smoke.mjs`: some endpoints in the published specs answer 404 or 500.
+
+## API behaviour worth knowing
+
+- A query with `device=` ignores `position` and returns the whole rulebase. Use `fetchRules`.
+- `/config/device/v1/*` settings answer HTTP 500 to `limit`/`offset`.
+- `total` is wrong on some endpoints (config versions report the page size).
+- Incidents need the right `X-PANW-Region`; a wrong region gives an empty list, and an unknown filter property is ignored. Expose filters only as enums.
+- Config Cleanup calls the SCM manager `SCM`, Policy Optimizer calls it `cloud_managed`. Both match only rules defined directly in `location` and answer an unknown one with an empty list.
+- A push job (`CommitAndPush`) reports OK even when a firewall failed. Only its child jobs (`CommitAll`, by `parent_id`) show the real result.
+- Policy Optimizer's list always reports `recommendation_count: 0`; only the per-rule endpoint has the real recommendations.
+- `config-versions` and rules describe the candidate or pushed SCM configuration, not local settings on the firewall.

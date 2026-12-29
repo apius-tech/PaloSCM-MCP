@@ -1,0 +1,58 @@
+{
+  "name": "palo-scm",
+  "displayName": "Palo SCM MCP",
+  "description": "Inspect and manage Palo Alto Networks firewalls in Strata Cloud Manager from Claude: rules, objects, network, incidents, unused and overly broad rules. Read-only by default; every change needs your approval.",
+  "author": {
+    "name": "Apius Technologies SA",
+    "url": "https://github.com/apius-tech"
+  },
+  "homepage": "https://github.com/apius-tech/PaloSCM-MCP",
+  "repository": "https://github.com/apius-tech/PaloSCM-MCP",
+  "license": "MIT",
+  "keywords": [
+    "palo-alto",
+    "strata-cloud-manager",
+    "scm",
+    "firewall",
+    "network-security"
+  ],
+  "userConfig": {
+    "tenant_id": {
+      "type": "string",
+      "title": "TSG ID",
+      "default": "",
+      "description": "Tenant Service Group ID: the number in the service account name."
+    },
+    "region": {
+      "type": "string",
+      "title": "Region",
+      "default": "",
+      "description": "Data region of the tenant, e.g. de, uk or americas. Needed only for incidents; a wrong region gives an empty list."
+    },
+    "client_id": {
+      "type": "string",
+      "title": "Client ID",
+      "default": "",
+      "description": "Service account, name@TSG.iam.panserviceaccount.com. For reading, give it the View Only Administrator role."
+    },
+    "client_secret": {
+      "type": "string",
+      "title": "Client secret",
+      "sensitive": true,
+      "default": "",
+      "description": "Stored in your system's secure credential store. Leave empty when you use a 1Password reference."
+    },
+    "secret_op_ref": {
+      "type": "string",
+      "title": "1Password reference",
+      "default": "",
+      "description": "Instead of the secret: op://vault/item/field, read with the op CLI on first use."
+    },
+    "allow_write": {
+      "type": "boolean",
+      "title": "Allow changes",
+      "default": false,
+      "description": "Adds the plan_* and apply_plan tools. Needs a service account that may write. You approve every change in a separate dialog."
+    }
+  }
+}

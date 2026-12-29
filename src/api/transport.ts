@@ -1,0 +1,157 @@
+import { loadCredentials, type Credentials } from "../config.js";
+import { redact } from "./redact.js";
+
+const TOKEN_URL = "https://auth.apps.paloaltonetworks.com/oauth2/access_token";
+export const HOSTS = {
+  strata: "https://api.strata.paloaltonetworks.com",
+  sase: "https://api.sase.paloaltonetworks.com",
+} as const;
+export type Host = keyof typeof HOSTS;
+
+export type Query = Record<string, string | number | undefined>;
+export type Item = Record<string, unknown>;
+
+export interface Options {
+  host?: Host;
+  headers?: Record<string, string>;
+}
+
+const TIMEOUT_MS = 30_000;
+const RETRYABLE = new Set([429, 502, 503, 504]);
+const SAFE_PATH = /^(\/[A-Za-z0-9_-]+)+(:[a-z]+)?$/;
+
+export type Method = "GET" | "POST" | "PUT" | "DELETE";
+
+export class ApiError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
+
+function errorText(status: number, body: string): string {
+  let detail = body.slice(0, 300);
+  try {
+    const json = JSON.parse(body);
+    const first = json._errors?.[0];
+    detail = [first?.message, first?.details?.errorType, json.error?.message, json.errorMessage]
+      .filter((part) => typeof part === "string" && part)
+      .join(" — ") || detail;
+  } catch {
+    // Not JSON: keep the start of the raw body.
+  }
+  const hint = status === 403 ? " (the service account's role doesn't allow this)" : "";
+  return `SCM API returned HTTP ${status}${hint}: ${detail}`;
+}
+
+/** OAuth login and HTTP. Tools never use it directly: they get ScmClient or ScmWriter. */
+export class Transport {
+  private credentials?: Promise<Credentials>;
+  private token?: { value: string; expiresAt: number };
+  private tokenRequest?: Promise<string>;
+
+  constructor(
+    private readonly load: () => Promise<Credentials> = () => loadCredentials(),
+    private readonly retryDelayMs = 500,
+  ) {}
+
+  private async requestToken(): Promise<string> {
+    this.credentials ??= this.load();
+    let credentials: Credentials;
+    try {
+      credentials = await this.credentials;
+    } catch (error) {
+      this.credentials = undefined; // let the next call retry, e.g. after unlocking 1Password
+      throw error;
+    }
+    const { tsgId, clientId, clientSecret } = credentials;
+    const response = await fetch(TOKEN_URL, {
+      method: "POST",
+      redirect: "error",
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+      headers: {
+        Authorization: `Basic ${Buffer.from(`${clientId}:${clientSecret}`).toString("base64")}`,
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body: new URLSearchParams({ grant_type: "client_credentials", scope: `tsg_id:${tsgId}` }),
+    });
+    if (!response.ok) {
+      this.credentials = undefined;
+      throw new ApiError(response.status, `SCM login failed (HTTP ${response.status}). Check the client ID, secret and TSG ID.`);
+    }
+    const body = (await response.json()) as { access_token: string; expires_in?: number };
+    this.token = { value: body.access_token, expiresAt: Date.now() + ((body.expires_in ?? 900) - 60) * 1000 };
+    return body.access_token;
+  }
+
+  /** Login of the service account, which SCM records as the author of changes. */
+  async account(): Promise<string> {
+    await this.accessToken();
+    return (await this.credentials!).clientId;
+  }
+
+  private accessToken(): Promise<string> {
+    if (this.token && Date.now() < this.token.expiresAt) return Promise.resolve(this.token.value);
+    this.tokenRequest ??= this.requestToken().finally(() => {
+      this.tokenRequest = undefined;
+    });
+    return this.tokenRequest;
+  }
+
+  /**
+   * One authenticated request. `mutates` marks calls that change SCM: after a network
+   * error or 5xx it's unknown whether they ran, so they are never repeated.
+   */
+  async send(
+    method: Method,
+    path: string,
+    { query = {}, body: payload, mutates = false, ...options }: Options & { query?: Query; body?: string; mutates?: boolean } = {},
+  ): Promise<unknown> {
+    if (!SAFE_PATH.test(path)) throw new Error(`Refused unsafe API path: ${path}`);
+    const url = new URL(HOSTS[options.host ?? "strata"] + path);
+    for (const [key, value] of Object.entries(query)) {
+      if (value !== undefined) url.searchParams.set(key, String(value));
+    }
+
+    let reauthenticated = false;
+    for (let attempt = 0; ; attempt++) {
+      const token = await this.accessToken();
+      let response: Response;
+      let body: string;
+      try {
+        response = await fetch(url, {
+          method,
+          redirect: "error",
+          signal: AbortSignal.timeout(TIMEOUT_MS),
+          headers: {
+            ...options.headers,
+            Authorization: `Bearer ${token}`,
+            Accept: "application/json",
+            ...(payload === undefined ? {} : { "Content-Type": "application/json" }),
+          },
+          body: payload,
+        });
+        body = await response.text();
+      } catch (error) {
+        if (mutates) {
+          throw new Error("The connection failed while changing SCM, so the change may or may not have been made. Check the current state before trying again.");
+        }
+        if (attempt >= 2) throw new Error(`SCM API unreachable: ${error instanceof Error ? error.message : error}`);
+        await this.backoff(attempt);
+        continue;
+      }
+      if (response.ok) return redact(body ? JSON.parse(body) : null);
+      if (response.status === 401 && !reauthenticated) {
+        reauthenticated = true;
+        this.token = undefined;
+        continue;
+      }
+      const repeatable = mutates ? response.status === 429 : RETRYABLE.has(response.status);
+      if (!repeatable || attempt >= 2) throw new ApiError(response.status, errorText(response.status, body));
+      await this.backoff(attempt);
+    }
+  }
+
+  private backoff(attempt: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, this.retryDelayMs * 2 ** attempt));
+  }
+}

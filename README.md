@@ -1,0 +1,124 @@
+# Palo SCM MCP
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
+**Inspect and manage Palo Alto Networks firewalls in Strata Cloud Manager (SCM) from an AI assistant.** An [MCP](https://modelcontextprotocol.io) server for Claude Code and other MCP clients that talks directly to the SCM REST API. For firewalls and Panorama managed through the PAN-OS API, see [Palo-MCP](https://github.com/apius-tech/Palo-MCP).
+
+> **Warning:** this server gives an AI model access to your firewall configuration. Models make mistakes. Use a View Only service account unless you need changes, and read every change before you approve it.
+
+- **Read-only by default.** Write tools don't exist until you turn them on.
+- **You approve every change** in a dialog opened by the server itself. The model can't answer it.
+- **No SDK, no telemetry, nothing written to disk.** Secrets in responses are masked.
+
+## Quick start
+
+You need Node.js 22.19 or later and an SCM service account: in SCM open **Common Services → Identity & Access → Add → Service Account**, give it the *View Only Administrator* role, and keep its client ID and secret.
+
+### Claude Code
+
+```sh
+claude plugin marketplace add apius-tech/PaloSCM-MCP@claude-plugin
+claude plugin install palo-scm@apius-palo-scm
+```
+
+Then run `/plugin configure palo-scm@apius-palo-scm` in Claude Code.
+
+### Other MCP clients
+
+```json
+{
+  "mcpServers": {
+    "palo-scm": {
+      "command": "npx",
+      "args": ["-y", "github:apius-tech/PaloSCM-MCP"],
+      "env": {
+        "SCM_TSG_ID": "1234567890",
+        "SCM_CLIENT_ID": "mcp@1234567890.iam.panserviceaccount.com",
+        "SCM_CLIENT_SECRET": "your-secret",
+        "SCM_REGION": "de"
+      }
+    }
+  }
+}
+```
+
+### Settings
+
+| Variable | Meaning |
+|---|---|
+| `SCM_TSG_ID`, `SCM_CLIENT_ID` | tenant and service account (required) |
+| `SCM_CLIENT_SECRET` | the secret, or use one of the next two |
+| `SCM_SECRET_OP_REF` | 1Password reference `op://vault/item/field`, read with the `op` CLI |
+| *(macOS keychain)* | used when both are empty: `security add-generic-password -s PaloSCM-MCP -a "<client id>" -w` |
+| `SCM_REGION` | data region, needed for incidents. SCM returns an empty list for a wrong region |
+| `SCM_ALLOW_WRITE` | `true` adds the write tools; anything else keeps the server read-only |
+
+## Try asking
+
+- "Which rules on Branch-FW let traffic in from the internet?"
+- "Where is 10.1.2.3 used?"
+- "What are the most important open incidents that aren't best-practice findings?"
+- "Which rules have had no hits for 90 days?"
+- "Is every firewall running the latest pushed version?"
+
+## Tools
+
+| Tool | Shows |
+|---|---|
+| `list_folders`, `list_snippets`, `list_devices` | hierarchy, firewalls, versions, HA, licences |
+| `get_rules` | security, NAT, decryption, app override, authentication, PBF, QoS, DoS and SD-WAN rules in evaluation order |
+| `get_objects` | addresses, groups, services, tags, applications, EDLs, HIP |
+| `get_network` | zones, interfaces, routing, IKE/IPsec, DNS proxy, DHCP |
+| `get_security_profiles` | threat, URL, DNS, file and decryption profiles |
+| `get_device_settings` | management, DNS/NTP, sessions, updates |
+| `get_identity` | authentication, server profiles, certificates |
+| `find_object` | an object by name or IP, with the groups and rules that use it |
+| `get_logging`, `get_sls_forwarding` | where logs go from the firewalls and from Strata Logging Service |
+| `summarize_incidents`, `list_incidents`, `get_incident` | SCM incidents with remediation |
+| `get_zero_hit_rules` | rules without hits (Config Cleanup) |
+| `list_optimizable_rules`, `get_rule_recommendations` | broad rules and narrower proposals (Policy Optimizer) |
+| `list_jobs`, `get_job`, `list_config_versions`, `get_running_versions`, `list_local_config_versions` | jobs, change history, versions on firewalls |
+
+`location` is a folder or a firewall (hostname or serial number). Configuration is read from the **candidate**, so it can contain changes that haven't been pushed. Some tools need the matching SCM licence.
+
+## Making changes
+
+With `SCM_ALLOW_WRITE=true` and a service account that may write:
+
+| Tool | Does |
+|---|---|
+| `plan_address`, `plan_address_group`, `plan_security_rule`, `plan_rule_move` | prepares a change and shows the difference; changes nothing |
+| `plan_push` | prepares a push to the firewalls, limited to this service account's own changes |
+| `apply_plan` | carries out one plan after you approve it |
+
+- **Approval comes from a person.** The server asks through [MCP elicitation](https://modelcontextprotocol.io/specification/2025-06-18/client/elicitation) and shows the exact change, the firewalls it reaches and warnings, for example about very broad rules. A client without elicitation can't change anything. An automation that you set up to answer such dialogs bypasses this protection.
+- **What you approve is what runs.** A plan works once, expires after 30 minutes, and is refused if the item changed in the meantime.
+- **Small scope.** Only addresses, static address groups and security rules can be changed. Changes stay in the candidate until a separately approved push.
+- **Separate account.** Register the server a second time for writing and keep the everyday one on View Only. The account's role is the final safeguard.
+
+## Privacy
+
+- **No data collection**, telemetry or analytics.
+- **Direct communication only:** requests go from your machine to `auth.apps`, `api.strata` and `api.sase` under `paloaltonetworks.com`.
+- **Your AI provider sees the answers.** Firewall configuration returned by the tools becomes part of the conversation with your model. Known secret fields are masked, but names, addresses and descriptions are not.
+- **Nothing is stored.** Data and plans live only in memory.
+
+## Development
+
+```sh
+npm ci && npm test && npm run typecheck
+node scripts/smoke.mjs <folder> <firewall> <ip>   # every read tool against a live tenant
+node scripts/smoke-plans.mjs <folder>             # plans only, declines every approval
+```
+
+Both live scripts take the `SCM_*` variables above; use a View Only account. See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md).
+
+## Disclaimer
+
+Provided "as is", without warranty of any kind. You are responsible for what a model does through this server. Try it in a lab first and keep your own change control. Report security problems as described in [SECURITY.md](SECURITY.md).
+
+Not affiliated with or endorsed by Palo Alto Networks. Palo Alto Networks, PAN-OS, Panorama, Prisma and Strata are trademarks of Palo Alto Networks, Inc.
+
+## License
+
+[MIT](LICENSE). See also [NOTICE](NOTICE).

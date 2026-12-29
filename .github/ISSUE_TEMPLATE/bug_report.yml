@@ -1,0 +1,13 @@
+name: Bug report
+description: Something doesn't work
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: "**Remove tenant data first**: TSG ID, serial numbers, hostnames, IP addresses and secrets. For vulnerabilities use the Security tab, not this form."
+  - type: textarea
+    attributes: { label: What happened, description: "Tool name, arguments and error text" }
+    validations: { required: true }
+  - type: input
+    attributes: { label: Version and MCP client }
+    validations: { required: true }

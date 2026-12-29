@@ -1,0 +1,439 @@
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { ElicitRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ScmClient, type Item } from "../src/api/client.js";
+import { Transport } from "../src/api/transport.js";
+import { writeEnabled } from "../src/config.js";
+import { createServer } from "../src/server.js";
+import { describe as describeItem } from "../src/write/diff.js";
+import { confirmationPages } from "../src/write/plans.js";
+import { isHuge, parseAddress } from "../src/api/ip.js";
+import { ScmWriter } from "../src/write/writer.js";
+
+const uuid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+const ADDRESSES = "/config/objects/v1/addresses";
+const GROUPS = "/config/objects/v1/address-groups";
+const RULES = "/config/security/v1/security-rules";
+
+function fakeScm() {
+  const rule = (n: number, name: string, extra: Item = {}): Item => ({
+    id: uuid(n), name, folder: "HQ-FW", from: ["LAN"], to: ["WAN"], source: ["web"], destination: ["any"], application: ["ssl"],
+    service: ["application-default"], action: "allow", log_setting: "CDL", profile_setting: { group: ["best"] }, ...extra,
+  }); // prettier-ignore
+  const db: Record<string, Item[]> = {
+    "/config/setup/v1/folders": [
+      { name: "All", type: "container", parent: "" },
+      { name: "HQ-FW", type: "container", parent: "All" },
+      { name: "111", type: "on-prem", parent: "HQ-FW" },
+    ],
+    "/config/setup/v1/devices": [{ name: "111", hostname: "FW-A", folder: "HQ-FW" }],
+    [ADDRESSES]: [
+      { id: uuid(1), name: "web", folder: "HQ-FW", ip_netmask: "10.0.0.1/32", description: "old" },
+      { id: uuid(2), name: "spare", folder: "HQ-FW", ip_netmask: "10.0.0.2/32" },
+      { id: uuid(3), name: "shared", folder: "All", ip_netmask: "10.0.0.3/32" },
+    ],
+    [GROUPS]: [{ id: uuid(4), name: "servers", folder: "HQ-FW", static: ["web"] }],
+    [RULES]: [rule(5, "r1"), rule(6, "r2")],
+    "/config/network/v1/zones": [{ name: "LAN" }, { name: "WAN" }],
+    "/config/operations/v1/config-versions/running": [{ device: "111", version: 1 }],
+  };
+  /** Lets a test break the reply to one request; the change itself still happens. */
+  const faults: Array<(method: string, path: string) => Response | undefined> = [];
+  const writes: Array<{ method: string; path: string; body?: Item; query: string }> = [];
+  vi.stubGlobal("fetch", async (input: URL | string, init: RequestInit) => {
+    const url = new URL(String(input));
+    const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+    if (url.host.startsWith("auth.")) return reply({ access_token: "t", expires_in: 900 });
+    const body = init.body ? (JSON.parse(String(init.body)) as Item) : undefined;
+    const [, base, id] = /^(.*?)(?:\/([0-9a-f-]{36}))?$/.exec(url.pathname)!;
+    const fault = () => faults.map((check) => check(String(init.method), url.pathname)).find(Boolean);
+    if (init.method === "GET" && fault()) return fault()!;
+    if (init.method !== "GET") {
+      writes.push({ method: String(init.method), path: url.pathname, body, query: url.search });
+      if (init.method === "POST" && db[base]) {
+        const created = { id: uuid(99), ...body };
+        db[base].push(created);
+        return reply(created, 201);
+      }
+      if (init.method === "PUT") db[base] = db[base].map((item) => (item.id === id ? { id, ...body } : item));
+      if (init.method === "DELETE") db[base] = db[base].filter((item) => item.id !== id);
+      return fault() ?? reply({ job_id: "7" });
+    }
+    if (id) return reply(db[base].find((item) => item.id === id));
+    const items = url.searchParams.get("position") === "post" ? [] : (db[base] ?? []);
+    return reply({ data: items, total: items.length });
+  });
+  return { db, writes, faults };
+}
+
+type Answer = { action: "accept" | "decline" | "cancel"; content?: Record<string, never> };
+const YES: Answer = { action: "accept", content: {} };
+
+async function connect(answer?: Answer | (() => Answer)) {
+  const scm = fakeScm();
+  const transport = new Transport(async () => ({ tsgId: "1", clientId: "svc@1.iam", clientSecret: "s" }), 0);
+  const server = createServer({ client: new ScmClient(transport), region: "de", writer: new ScmWriter(transport) });
+  const client = new Client({ name: "test", version: "1" }, { capabilities: answer ? { elicitation: {} } : {} });
+  const prompts: string[] = [];
+  if (answer) {
+    client.setRequestHandler(ElicitRequestSchema, async ({ params }) => {
+      prompts.push(params.message);
+      return typeof answer === "function" ? answer() : answer;
+    });
+  }
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(a), client.connect(b)]);
+  const call = async (name: string, args: Record<string, unknown>) => {
+    const result = (await client.callTool({ name, arguments: args })) as { isError?: boolean; content: Array<{ text: string }> };
+    const { text } = result.content[0];
+    return { failed: result.isError === true, text, json: result.isError ? undefined : JSON.parse(text) };
+  };
+  const planAndApply = async (name: string, args: Record<string, unknown>) => {
+    const plan = await call(name, args);
+    if (plan.failed) throw new Error(plan.text);
+    return call("apply_plan", { plan_id: plan.json.plan_id });
+  };
+  return { ...scm, call, planAndApply, prompts, client };
+}
+afterEach(() => vi.unstubAllGlobals());
+
+const update = { action: "update", name: "web", folder: "HQ-FW", ip_netmask: "10.0.0.9/32" };
+
+describe("write mode", () => {
+  it("is off unless explicitly true, and then no write tool exists", async () => {
+    for (const value of [undefined, "", "1", "TRUE", "false"]) expect(writeEnabled({ SCM_ALLOW_WRITE: value })).toBe(false);
+    expect(writeEnabled({ SCM_ALLOW_WRITE: "true" })).toBe(true);
+    fakeScm();
+    const server = createServer({ client: new ScmClient(), region: "de" });
+    const client = new Client({ name: "test", version: "1" });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(a), client.connect(b)]);
+    const { tools } = await client.listTools();
+    expect(tools.filter((tool) => !tool.annotations?.readOnlyHint || /plan/.test(tool.name))).toEqual([]);
+  });
+
+  it("marks only apply_plan as changing configuration", async () => {
+    const { client } = await connect(YES);
+    const { tools } = await client.listTools();
+    expect(tools.filter((tool) => !tool.annotations?.readOnlyHint).map((tool) => tool.name)).toEqual(["apply_plan"]);
+  });
+});
+
+describe("confirmation", () => {
+  it("planning sends nothing", async () => {
+    const { call, writes } = await connect(YES);
+    expect((await call("plan_address", update)).json.changes).toEqual(["Address: 10.0.0.1/32 → 10.0.0.9/32"]);
+    expect(writes).toEqual([]);
+  });
+
+  it.each([
+    ["decline", "declined"],
+    ["cancel", "closed the dialog"],
+  ] as const)(
+    "changes nothing after %s",
+    async (action, message) => {
+      const { planAndApply, writes } = await connect({ action });
+      expect(await planAndApply("plan_address", update)).toMatchObject({ failed: true, text: expect.stringContaining(message) });
+      expect(writes).toEqual([]);
+    },
+  );
+
+  it("changes nothing when the client can't ask the user", async () => {
+    const { planAndApply, writes } = await connect();
+    expect((await planAndApply("plan_address", update)).text).toContain("confirmation dialog");
+    expect(writes).toEqual([]);
+  });
+
+  it("shows the change and its reach, and runs a plan only once", async () => {
+    const { call, prompts, writes } = await connect(YES);
+    const { plan_id } = (await call("plan_address", update)).json;
+    const results = [await call("apply_plan", { plan_id }), await call("apply_plan", { plan_id })];
+    expect(results.map((result) => result.failed).sort()).toEqual([false, true]);
+    expect(prompts.filter((prompt) => prompt.includes("Update address"))).toHaveLength(1);
+    expect(prompts[0]).toContain("Update address \"web\" in HQ-FW");
+    expect(prompts.join("\n")).toContain("10.0.0.1/32 → 10.0.0.9/32");
+    expect(prompts.join("\n")).toContain("FW-A");
+    expect(writes).toHaveLength(1);
+  });
+
+  it("stops when the item changed between the plan and the answer", async () => {
+    const setup = await connect(() => {
+      setup.db[ADDRESSES][0].description = "edited by someone";
+      return YES;
+    });
+    expect((await setup.planAndApply("plan_address", update)).text).toContain("changed in SCM");
+    expect(setup.writes).toEqual([]);
+  });
+
+  const columns = (text: string) => [...text].reduce((sum, char) => sum + (char.codePointAt(0)! >= 0x1100 ? 2 : 1), 0);
+  const expectToFit = (pages: string[]) => {
+    for (const page of pages) {
+      expect(page.split("\n").length).toBeLessThanOrEqual(3);
+      for (const row of page.split("\n")) expect(columns(row)).toBeLessThanOrEqual(74);
+    }
+  };
+  const draft = (extra: object) => ({ title: "Create x", changes: [], impact: [], warnings: [], run: async () => null, ...extra });
+
+  it("fits a small change on one readable page", () => {
+    const small = { title: 'Update address "web" in HQ-FW', impact: ["No firewalls in HQ-FW"], changes: ["Address: 10.0.0.1/32 → 10.0.0.9/32"] };
+    expect(confirmationPages(draft(small))).toEqual([
+      'Update address "web" in HQ-FW\nNo firewalls in HQ-FW  |  Address: 10.0.0.1/32 → 10.0.0.9/32',
+    ]);
+  });
+
+  it("splits a long change into pages that fit, without losing anything", () => {
+    const changes = Array.from({ length: 40 }, (_, i) => `field${i}: value${i}`);
+    const pages = confirmationPages(draft({ changes, impact: ["FW-A"], warnings: ["broad"] }));
+    expect(pages.length).toBeGreaterThan(1);
+    expectToFit(pages);
+    for (const change of changes) expect(pages.join("\n")).toContain(change);
+    expect(pages[0]).toMatch(/^\[1\/\d+, Accept = next\] Create x\n⚠️ broad {2}\| {2}FW-A/);
+    expect(pages.filter((page) => page.includes("Accept = APPLY"))).toEqual([pages.at(-1)]);
+  });
+
+  it("fits long names, long words and wide characters", () => {
+    const pages = confirmationPages(draft({ title: `Update address "${"n".repeat(63)}" in folder HQ-FW`, changes: ["漢字🔥".repeat(30), "z".repeat(100)] }));
+    expectToFit(pages);
+    expect(pages.join("").match(/[漢字🔥]/gu)).toHaveLength(90);
+    expect(pages.join("").match(/z/g)).toHaveLength(100);
+  });
+
+  it("asks about one change at a time and keeps the other plan usable", async () => {
+    const open: Array<() => void> = [];
+    const setup = await connect(YES);
+    setup.client.setRequestHandler(ElicitRequestSchema, () => new Promise((resolve) => open.push(() => resolve(YES))));
+    const first = (await setup.call("plan_address", update)).json.plan_id;
+    const second = (await setup.call("plan_address", { action: "delete", name: "spare", folder: "HQ-FW" })).json.plan_id;
+    const running = setup.call("apply_plan", { plan_id: first });
+    await vi.waitFor(() => expect(open).toHaveLength(1));
+    expect((await setup.call("apply_plan", { plan_id: second })).text).toContain("Another change is waiting");
+    while (setup.writes.length < 1) {
+      open.shift()?.();
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    expect((await running).failed).toBe(false);
+    const next = setup.call("apply_plan", { plan_id: second });
+    while (setup.writes.length < 2) {
+      open.shift()?.();
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    expect((await next).failed).toBe(false);
+  });
+
+  it("quotes free text", async () => {
+    const { call } = await connect(YES);
+    const text = "x | No firewalls in HQ-FW";
+    expect((await call("plan_push", { folders: ["HQ-FW"], description: text })).json.warnings).toContain(`Push description: ${JSON.stringify(text)}`);
+  });
+
+  it("refuses a change nobody could review", () => {
+    const changes = Array.from({ length: 400 }, (_, i) => `field${i}: value${i}`);
+    expect(() => confirmationPages({ title: "t", changes, impact: [], warnings: [], run: async () => null })).toThrow("too large");
+  });
+
+  it("changes nothing when a later page is declined", async () => {
+    let shown = 0;
+    const { planAndApply, writes, prompts } = await connect(() => (++shown === 2 ? { action: "decline" } : YES));
+    expect((await planAndApply("plan_address", { ...update, description: "x".repeat(400) })).failed).toBe(true);
+    expect(prompts).toHaveLength(2);
+    expect(writes).toEqual([]);
+  });
+
+  it("does not let a value start its own row in the dialog", () => {
+    expect(describeItem({ description: 'x\n"No firewalls' })).toEqual(['Description: "x\\n\\"No firewalls"']);
+    expect(confirmationPages(draft({ impact: ["a\nb"] }))).toEqual(["Create x\na ⏎ b"]);
+  });
+});
+
+describe("addresses and groups", () => {
+  it("keeps untouched fields and swaps the value type", async () => {
+    const { planAndApply, writes } = await connect(YES);
+    await planAndApply("plan_address", { action: "update", name: "web", folder: "HQ-FW", fqdn: "web.test" });
+    expect(writes).toEqual([
+      { method: "PUT", path: `${ADDRESSES}/${uuid(1)}`, query: "", body: { name: "web", folder: "HQ-FW", description: "old", fqdn: "web.test" } },
+    ]);
+  });
+
+  it.each([
+    ["an inherited object", "plan_address", { ...update, name: "shared" }, "defined in folder All"],
+    ["a firewall as target", "plan_address", { ...update, folder: "FW-A" }, "is a firewall"],
+    ["an invalid address", "plan_address", { ...update, ip_netmask: "10.0.0" }, "not a valid IP"],
+    ["an existing name", "plan_address", { ...update, action: "create", name: "shared" }, "already exists"],
+    ["deleting an object in use", "plan_address", { action: "delete", name: "web", folder: "HQ-FW" }, "still used by: group servers"],
+    ["an unknown member", "plan_address_group", { action: "update", name: "servers", folder: "HQ-FW", add_members: ["nope"] }, "nope"],
+    ["emptying a group", "plan_address_group", { action: "update", name: "servers", folder: "HQ-FW", remove_members: ["web"] }, "empty"],
+    ["an update without effect", "plan_address", { ...update, ip_netmask: "10.0.0.1/32" }, "change nothing"],
+  ])("refuses %s", async (_label, tool, args, message) => {
+    const { call, writes } = await connect(YES);
+    expect(await call(tool, args)).toMatchObject({ failed: true, text: expect.stringContaining(message) });
+    expect(writes).toEqual([]);
+  });
+
+  it("adds a member and deletes an unused object", async () => {
+    const { planAndApply, writes } = await connect(YES);
+    await planAndApply("plan_address_group", { action: "update", name: "servers", folder: "HQ-FW", add_members: ["shared"] });
+    await planAndApply("plan_address", { action: "delete", name: "spare", folder: "HQ-FW" });
+    expect(writes[0].body?.static).toEqual(["web", "shared"]);
+    expect(writes[1]).toMatchObject({ method: "DELETE", path: `${ADDRESSES}/${uuid(2)}` });
+  });
+});
+
+describe("rules", () => {
+  const rule = {
+    action: "create", name: "new", folder: "HQ-FW", from: ["LAN"], to: ["WAN"], source: ["web"], destination: ["8.8.8.8/32"],
+    application: ["dns"], service: ["application-default"], rule_action: "allow",
+  }; // prettier-ignore
+
+  it("creates a rule and puts it in its place", async () => {
+    const { planAndApply, prompts, writes } = await connect(YES);
+    await planAndApply("plan_security_rule", { ...rule, place: { where: "before", rule: "r2" } });
+    expect(prompts.join(" ")).toMatch(/no security profile[\s\S]*no log profile/);
+    expect(writes[0]).toMatchObject({ method: "POST", path: RULES, query: "?position=pre", body: { name: "new", action: "allow", source_user: ["any"] } });
+    expect(writes[1]).toEqual({ method: "POST", path: `${RULES}/${uuid(99)}:move`, query: "", body: { destination: "before", destination_rule: uuid(6), rulebase: "pre" } });
+  });
+
+  it("warns about a wide-open rule and rejects unknown zones", async () => {
+    const { call } = await connect(YES);
+    const open = { ...rule, source: ["any"], destination: ["any"], application: ["any"], service: ["any"] };
+    expect((await call("plan_security_rule", open)).json.warnings[0]).toContain("Very broad");
+    expect((await call("plan_security_rule", { ...rule, from: ["LAMN"] })).text).toContain("LAMN");
+  });
+
+  it("disables a rule without touching the rest", async () => {
+    const { planAndApply, writes, db } = await connect(YES);
+    const { id: _id, ...before } = db[RULES][0];
+    await planAndApply("plan_security_rule", { action: "update", name: "r1", folder: "HQ-FW", disabled: true });
+    expect(writes[0].body).toEqual({ ...before, disabled: true });
+  });
+});
+
+describe("push", () => {
+  it("covers only this account's changes and names the firewalls", async () => {
+    const { planAndApply, prompts, writes } = await connect(YES);
+    await planAndApply("plan_address", update);
+    const result = await planAndApply("plan_push", { folders: ["HQ-FW"], description: "CHG-1 test" });
+    expect(result.json.result.job_id).toBe("7");
+    expect(prompts.slice(1).join(" ")).toMatch(/PUSH.*LIVE TRAFFIC.*FW-A.*Update address "web"/s);
+    expect(writes[1]).toEqual({
+      method: "POST",
+      path: "/config/operations/v1/config-versions/candidate:push",
+      query: "",
+      body: { folders: ["HQ-FW"], description: "CHG-1 test", admin: ["svc@1.iam"] },
+    });
+  });
+});
+
+describe("push confirmation is complete", () => {
+  const push = { folders: ["HQ-FW"], description: "CHG-1 test" };
+
+  it("rejects a push planned before a later change", async () => {
+    const { call, planAndApply, writes } = await connect(YES);
+    const { plan_id } = (await call("plan_push", push)).json;
+    await planAndApply("plan_address", update);
+    expect((await call("apply_plan", { plan_id })).text).toContain("Other changes were made");
+    expect(writes.map((write) => write.method)).toEqual(["PUT"]);
+  });
+
+  it("lists a change whose read-back failed", async () => {
+    const setup = await connect(YES);
+    const { plan_id } = (await setup.call("plan_address", update)).json;
+    let changed = false;
+    setup.faults.push((method) => {
+      if (method === "PUT") changed = true;
+      return method === "GET" && changed ? new Response("{}", { status: 404 }) : undefined;
+    });
+    expect((await setup.call("apply_plan", { plan_id })).text).toContain("could not be read back");
+    setup.faults.length = 0;
+    expect((await setup.call("plan_push", push)).json.changes).toEqual(["Update address \"web\" in HQ-FW"]);
+  });
+
+  it.each([
+    [503, [expect.stringContaining("outcome unknown")]],
+    [400, [expect.stringContaining("No changes")]],
+  ])("after HTTP %i lists %j", async (status, expected) => {
+    const setup = await connect(YES);
+    setup.faults.push((method) => (method === "PUT" ? new Response("{}", { status }) : undefined));
+    expect((await setup.planAndApply("plan_address", update)).failed).toBe(true);
+    expect((await setup.call("plan_push", push)).json.changes).toEqual(expected);
+  });
+});
+
+describe("push tracking", () => {
+  const JOBS = "/config/operations/v1/jobs";
+  const job = (id: string, parent_id: string, result_str = "OK") => ({ id, parent_id, status_str: result_str === "OK" ? "FIN" : "PUSHFAIL", result_str });
+  const push = (folder: string) => ({ folders: [folder], description: "CHG-1 test" });
+
+  it("keeps a change listed until the push reached every firewall", async () => {
+    const { call, planAndApply, db } = await connect(YES);
+    await planAndApply("plan_address", update);
+    await planAndApply("plan_push", push("HQ-FW"));
+    const listed = async () => (await call("plan_push", push("HQ-FW"))).json.changes[0];
+
+    expect(await listed()).toContain("push job 7 started earlier, success not confirmed");
+    db[JOBS] = [job("7", "0")];
+    expect(await listed()).toContain("not confirmed");
+    db[JOBS] = [job("7", "0"), job("8", "7"), job("9", "7", "FAIL")];
+    expect(await listed()).toContain("not confirmed");
+    db[JOBS] = [job("7", "0"), job("8", "7"), job("9", "7")];
+    expect(await listed()).toContain("No changes");
+  });
+
+  it("follows the folder hierarchy", async () => {
+    const { call, planAndApply, db } = await connect(YES);
+    db["/config/setup/v1/folders"].push({ name: "Lab", type: "container", parent: "All" });
+    await planAndApply("plan_address", update);
+    expect((await call("plan_push", push("All"))).json.changes).toEqual([expect.stringContaining('Update address "web"')]);
+    expect((await call("plan_push", push("Lab"))).json.warnings.at(-1)).toContain("not in the chosen folders");
+    await planAndApply("plan_address", { ...update, name: "shared", folder: "All" });
+    expect((await call("plan_push", push("HQ-FW"))).json.warnings.at(-1)).toContain("may be pushed too");
+  });
+});
+
+describe("wide rules", () => {
+  it.each([
+    ["0.0.0.0/0", true], ["128.0.0.0/1", true], ["::/0", true], ["0.0.0.0-255.255.255.255", true], ["::-ffff::", true],
+    ["10.0.0.0/8", false], ["10.0.0.1", false], ["10.0.0.1-10.0.0.9", false], ["2001:db8::/32", false],
+    ["0.0.0.0/0.0.0.0", true], ["10.0.0.0/33", true], ["$variable", true],
+  ])("isHuge(%s) = %s", (value, expected) => expect(isHuge(value)).toBe(expected)); // prettier-ignore
+
+  it.each(["10.0.0.0/255.0.0.0", "10.0.0.0/33", "10.0.0.0/", "10.0.0.1-", "10.0.0.1-::1", "::/129", "web", ""])("parseAddress rejects %j", (value) =>
+    expect(parseAddress(value)).toBeUndefined(),
+  );
+
+  it("sees through objects, groups and negation", async () => {
+    const { call, db } = await connect(YES);
+    db[ADDRESSES].push({ id: uuid(20), name: "all-v4", folder: "All", ip_netmask: "0.0.0.0/0" });
+    db[GROUPS].push({ id: uuid(21), name: "wrap", folder: "All", static: ["all-v4"] });
+    const plan = (args: Item) => call("plan_security_rule", { action: "update", name: "r1", folder: "HQ-FW", ...args });
+    expect((await plan({ source: ["wrap"] })).json.warnings.join()).toContain("source, destination");
+    expect((await plan({ source: ["0.0.0.0/0"] })).json.warnings.join()).toContain("source, destination");
+    expect((await plan({ source: ["shared"] })).json.warnings).toEqual([]);
+    db[RULES][0].negate_source = true;
+    expect((await plan({ source: ["shared"] })).json.warnings.join()).toContain("source, destination");
+  });
+});
+
+describe("ScmWriter", () => {
+  const send = vi.fn();
+  const writer = new ScmWriter({ send } as unknown as Transport);
+  it("refuses bad ids and masked secrets", async () => {
+    await expect(writer.remove("address", "../../x")).rejects.toThrow("invalid");
+    await expect(writer.create("address", { name: "a", description: "***" })).rejects.toThrow("masked");
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("never repeats a change after a network error or 5xx", async () => {
+    for (const reply of [() => Promise.reject(new Error("reset")), async () => new Response("{}", { status: 503 })]) {
+      let changes = 0;
+      vi.stubGlobal("fetch", async (url: URL | string) => {
+        if (String(url).includes("auth.")) return new Response('{"access_token":"t"}');
+        changes++;
+        return reply();
+      });
+      const transport = new Transport(async () => ({ tsgId: "1", clientId: "a", clientSecret: "b" }), 0);
+      await expect(new ScmWriter(transport).remove("address", uuid(1))).rejects.toThrow();
+      expect(changes).toBe(1);
+    }
+  });
+});

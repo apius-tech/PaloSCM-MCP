@@ -1,0 +1,29 @@
+import { describe, expect, it } from "vitest";
+import { loadCredentials, loadRegion } from "../src/config.js";
+
+const base = { SCM_TSG_ID: "1", SCM_CLIENT_ID: "id" };
+
+describe("loadCredentials", () => {
+  it("uses the secret from the environment", async () => {
+    expect(await loadCredentials({ ...base, SCM_CLIENT_SECRET: "s" })).toEqual({ tsgId: "1", clientId: "id", clientSecret: "s" });
+  });
+  it("names what is missing", async () => {
+    await expect(loadCredentials({})).rejects.toThrow("SCM_TSG_ID");
+    await expect(loadCredentials({ SCM_TSG_ID: "1" })).rejects.toThrow("SCM_CLIENT_ID");
+  });
+  it("accepts only op:// references", async () => {
+    await expect(loadCredentials({ ...base, SCM_SECRET_OP_REF: "--help" })).rejects.toThrow("op://");
+  });
+});
+
+it("server version matches package.json", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { VERSION } = await import("../src/server.js");
+  expect(VERSION).toBe(JSON.parse(readFileSync("package.json", "utf8")).version);
+});
+
+it("has no default region and rejects anything that isn't a region name", () => {
+  expect(loadRegion({})).toBeUndefined();
+  expect(loadRegion({ SCM_REGION: " DE " })).toBe("de");
+  expect(() => loadRegion({ SCM_REGION: "de\r\nX: 1" })).toThrow("SCM_REGION");
+});

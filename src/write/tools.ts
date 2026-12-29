@@ -1,0 +1,418 @@
+import { z } from "zod";
+import type { Item } from "../api/client.js";
+import { isHuge, parseAddress } from "../api/ip.js";
+import { NETWORK, OBJECTS, RULEBASES } from "../api/resources.js";
+import { fetchRules } from "../api/rules.js";
+import { rulesUsing, withParentGroups } from "../tools/search.js";
+import { registerTool, type Context } from "../tools/shared.js";
+import { describe, diff } from "./diff.js";
+import type { Change, Draft, Plans } from "./plans.js";
+import type { Placement, Resource } from "./writer.js";
+
+const PATHS: Record<Resource, string> = {
+  address: OBJECTS.addresses,
+  "address-group": OBJECTS["address-groups"],
+  "security-rule": RULEBASES.security,
+};
+const LABELS: Record<Resource, string> = { address: "address", "address-group": "address group", "security-rule": "security rule" };
+
+const NOT_LIVE = "Not live until a push";
+const name = z.string().min(1).max(63);
+const NEW_NAME = /^[A-Za-z0-9_][A-Za-z0-9 _.-]*$/;
+const action = z.enum(["create", "update", "delete"]);
+const folder = z.string().describe("Folder where the item is (or will be) defined. Not a firewall.");
+const names = z.array(z.string().min(1)).min(1);
+const description = z.string().max(1023).optional();
+const tags = z.array(z.string()).optional();
+const placement = z
+  .object({ where: z.enum(["top", "bottom", "before", "after"]), rule: z.string().optional().describe("Reference rule for before/after") })
+  .refine(({ where, rule }) => (where === "before" || where === "after") === (rule !== undefined), "before/after need `rule`; top/bottom must not have it");
+
+const isLiteral = (value: string) => parseAddress(value) !== undefined;
+const defined = (item: Item): Item => Object.fromEntries(Object.entries(item).filter(([, value]) => value !== undefined));
+
+export function registerWriteTools(context: Context, plans: Plans): void {
+  const { client, locations } = context;
+
+  const planTool = <Shape extends z.ZodRawShape>(
+    toolName: string,
+    title: string,
+    text: string,
+    shape: Shape,
+    handler: (args: z.infer<z.ZodObject<Shape>>) => Promise<Draft>,
+  ) =>
+    registerTool(
+      context,
+      toolName,
+      title,
+      `[PLAN ONLY] ${text} Changes nothing by itself: returns a plan for apply_plan.`,
+      shape,
+      { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+      async (args) => plans.add(await handler(args)),
+    );
+
+  const container = async (input: string) => {
+    const scope = await locations.resolve(input);
+    if (scope.query.device) throw new Error(`"${input}" is a firewall. Changes are made in a folder, e.g. "${scope.folder}".`);
+    return scope;
+  };
+  const reach = async (target: string) => {
+    const firewalls = await locations.firewallsUnder(target);
+    return firewalls.length ? `Firewalls: ${firewalls.join(", ")}` : `No firewalls in ${target}`;
+  };
+  const listAll = (resource: Resource, query: Item) =>
+    resource === "security-rule" ? fetchRules(client, "security", query as never) : client.list(PATHS[resource], query as never);
+
+  /** The item defined in this very folder; inherited ones have to be changed where they live. */
+  const own = async (resource: Resource, wanted: string, target: string): Promise<{ item: Item; position?: string }> => {
+    const found = (await listAll(resource, { folder: target })).filter((item) => item.name === wanted);
+    const item = found.find((candidate) => candidate.folder === target && !candidate.snippet);
+    if (!item) {
+      const [other] = found;
+      throw new Error(
+        other
+          ? `"${wanted}" is inherited in ${target}; it is defined in ${other.snippet ? `snippet ${other.snippet}` : `folder ${other.folder}`}.`
+          : `"${wanted}" does not exist in ${target}.`,
+      );
+    }
+    const position = item.position as string | undefined;
+    // Take the full record; it's also what the later check compares against.
+    return { item: (await client.get(`${PATHS[resource]}/${item.id}`)) as Item, position };
+  };
+  const unchanged = (resource: Resource, item: Item) => async () => {
+    const now = await client.get(`${PATHS[resource]}/${item.id}`);
+    if (JSON.stringify(now) !== JSON.stringify(item)) throw new Error("The item changed in SCM after the plan was made. Nothing was changed; create a new plan.");
+  };
+  const absent = async (resource: Resource, wanted: string, target: string) => {
+    const existing = (await listAll(resource, { folder: target })).find((item) => item.name === wanted);
+    if (existing) throw new Error(`"${wanted}" already exists (${existing.snippet ? `snippet ${existing.snippet}` : `folder ${existing.folder}`}).`);
+  };
+
+  const unknownAddresses = async (values: string[], target: string) => {
+    const wanted = values.filter((value) => value !== "any" && !isLiteral(value));
+    if (!wanted.length) return [];
+    const lists = await Promise.all(
+      (["addresses", "address-groups", "external-dynamic-lists", "regions"] as const).map((type) => client.list(OBJECTS[type], { folder: target })),
+    );
+    const known = new Set(lists.flat().map((item) => item.name));
+    return wanted.filter((value) => !known.has(value));
+  };
+  const requireAddresses = async (values: string[], target: string) => {
+    const unknown = await unknownAddresses(values, target);
+    if (unknown.length) throw new Error(`Not defined in ${target} or its parents: ${unknown.join(", ")}. Create them first or fix the names.`);
+  };
+
+  /** Shared create/update/delete flow. `fields` holds only what the caller wants to set. */
+  const draft = async (
+    resource: Resource,
+    verb: z.infer<typeof action>,
+    wanted: string,
+    target: string,
+    fields: Item,
+    options: { replaces?: string[]; warnings?: (after: Item, target: string) => Promise<string[]>; position?: "pre" | "post"; place?: Placement } = {},
+  ): Promise<Draft> => {
+    const label = LABELS[resource];
+    const impact = [await reach(target), NOT_LIVE];
+
+    if (verb === "create") {
+      if (!NEW_NAME.test(wanted)) throw new Error("A new name may contain only letters, digits, spaces and _ . -");
+      await absent(resource, wanted, target);
+      const body = { name: wanted, folder: target, ...fields };
+      const title = `Create ${label} ${JSON.stringify(wanted)} in ${target}`;
+      const where = options.place && placementText(options.place);
+      return {
+        title,
+        folder: target,
+        changes: [...describe(body), ...(options.position ? [`Section: ${options.position}-rules`] : []), ...(where ? [`Place: ${where}`] : [])],
+        impact,
+        warnings: (await options.warnings?.(body, target)) ?? [],
+        verify: () => absent(resource, wanted, target),
+        run: async (writer) => {
+          const created = await writer.create(resource, body, options.position);
+          if (options.place && options.position) {
+            try {
+              await writer.moveRule(String(created.id), options.position, options.place);
+            } catch (error) {
+              throw new Error(`The rule was created, but not moved to its place: ${error instanceof Error ? error.message : error}`);
+            }
+          }
+          return created;
+        },
+      };
+    }
+
+    const { item } = await own(resource, wanted, target);
+    const id = String(item.id);
+    if (verb === "delete") {
+      const groups = await client.list(OBJECTS["address-groups"], { folder: target });
+      if (resource !== "security-rule") {
+        const all = withParentGroups(new Set([wanted]), groups);
+        const rules = await rulesUsing(client, { folder: target }, all);
+        const users = [...[...all].filter((entry) => entry !== wanted).map((entry) => `group ${entry}`), ...rules.map((rule) => `${rule.rulebase} rule ${rule.rule}`)];
+        if (users.length) throw new Error(`"${wanted}" is still used by: ${users.slice(0, 20).join(", ")}${users.length > 20 ? ` and ${users.length - 20} more` : ""}.`);
+      }
+      const title = `Delete ${label} ${JSON.stringify(wanted)} from ${target}`;
+      const { id: _id, ...shown } = item;
+      return {
+        title,
+        folder: target,
+        changes: describe(shown).map((line, index) => (index === 0 ? `Will be lost: ${line}` : line)),
+        impact,
+        warnings: [],
+        verify: unchanged(resource, item),
+        run: (writer) => writer.remove(resource, id),
+      };
+    }
+
+    const kept = Object.fromEntries(Object.entries(item).filter(([key]) => key !== "id" && !options.replaces?.includes(key)));
+    const body = { ...kept, ...fields };
+    const { id: _id, ...before } = item;
+    const changes = diff(before, body);
+    if (!changes.length) throw new Error("This update would change nothing.");
+    const title = `Update ${label} ${JSON.stringify(wanted)} in ${target}`;
+    return {
+      title,
+      folder: target,
+      changes,
+      impact,
+      warnings: (await options.warnings?.(body, target)) ?? [],
+      verify: unchanged(resource, item),
+      run: async (writer) => {
+        await writer.update(resource, id, body);
+        // A failed read-back must not make a completed change look failed.
+        return client.get(`${PATHS[resource]}/${id}`).catch(() => "Changed, but the new state could not be read back.");
+      },
+    };
+  };
+
+  planTool(
+    "plan_address",
+    "Plan Address Change",
+    "Creates, updates or deletes an address object. Give exactly one of ip_netmask, ip_range, fqdn when creating.",
+    { action, name, folder, ip_netmask: z.string().optional(), ip_range: z.string().optional(), fqdn: z.string().optional(), description, tag: tags },
+    async ({ action: verb, name: wanted, folder: input, description: text, tag, ...values }) => {
+      const target = (await container(input)).folder;
+      const value = defined(values);
+      const count = Object.keys(value).length;
+      if (count > 1 || (verb === "create" && count === 0)) throw new Error("Give exactly one of ip_netmask, ip_range, fqdn.");
+      for (const entry of [value.ip_netmask, value.ip_range]) {
+        if (entry !== undefined && !isLiteral(String(entry))) throw new Error(`"${entry}" is not a valid IP address, subnet (as /prefix) or range.`);
+      }
+      return draft("address", verb, wanted, target, defined({ ...value, description: text, tag }), {
+        // A new value may be of a different type, so the old one has to go.
+        replaces: count ? ["ip_netmask", "ip_range", "ip_wildcard", "fqdn"] : [],
+      });
+    },
+  );
+
+  planTool(
+    "plan_address_group",
+    "Plan Address Group Change",
+    "Creates, updates or deletes a static address group. To edit members use add_members/remove_members; `members` replaces the whole list.",
+    {
+      action,
+      name,
+      folder,
+      members: names.optional(),
+      add_members: names.optional(),
+      remove_members: names.optional(),
+      description,
+      tag: tags,
+    },
+    async ({ action: verb, name: wanted, folder: input, members, add_members, remove_members, description: text, tag }) => {
+      const target = (await container(input)).folder;
+      let list = members;
+      if (add_members || remove_members) {
+        if (verb !== "update" || members) throw new Error("add_members/remove_members work only with action=update and without members.");
+        const current = (await own("address-group", wanted, target)).item.static;
+        if (!Array.isArray(current)) throw new Error(`"${wanted}" is a dynamic group; its members come from tags.`);
+        const missing = (remove_members ?? []).filter((member) => !current.includes(member));
+        if (missing.length) throw new Error(`Not members of "${wanted}": ${missing.join(", ")}.`);
+        list = [...new Set([...current, ...(add_members ?? [])])].filter((member) => !remove_members?.includes(member));
+        if (!list.length) throw new Error("A group can't be left empty.");
+      }
+      if (verb === "create" && !list) throw new Error("A new group needs members.");
+      if (list?.includes("any")) throw new Error('"any" can\'t be a group member.');
+      if (verb !== "delete") await requireAddresses(add_members ?? members ?? [], target);
+      return draft("address-group", verb, wanted, target, defined({ static: list, description: text, tag }), { replaces: list ? ["dynamic"] : [] });
+    },
+  );
+
+  /** Names in `values` that are open to (almost) every address, directly or through objects and groups. */
+  const openAddresses = async (values: unknown, target: string): Promise<boolean> => {
+    const list = Array.isArray(values) ? values.map(String) : [];
+    if (list.some((value) => value === "any" || (isLiteral(value) && isHuge(value)))) return true;
+    if (list.every(isLiteral)) return false;
+    const [addresses, groups] = await Promise.all(
+      (["addresses", "address-groups"] as const).map((type) => client.list(OBJECTS[type], { folder: target })),
+    );
+    const huge = addresses.filter((item) => [item.ip_netmask, item.ip_range, item.ip_wildcard].some((value) => typeof value === "string" && isHuge(value)));
+    const open = withParentGroups(new Set(huge.map((item) => String(item.name))), groups);
+    return list.some((value) => open.has(value));
+  };
+
+  const ruleWarnings = async (rule: Item, target: string): Promise<string[]> => {
+    const has = (key: string) => Array.isArray(rule[key]) && (rule[key] as unknown[]).includes("any");
+    const [source, destination] = await Promise.all([openAddresses(rule.source, target), openAddresses(rule.destination, target)]);
+    const open = [
+      ...(source || rule.negate_source === true ? ["source"] : []),
+      ...(destination || rule.negate_destination === true ? ["destination"] : []),
+      ...["application", "service"].filter(has),
+    ];
+    const allow = rule.action === "allow" && rule.disabled !== true;
+    const wide = open.length >= 3 || (open.includes("source") && open.includes("destination"));
+    return [
+      ...(allow && wide ? [`Very broad: any (or almost) in ${open.join(", ")}`] : []),
+      ...(allow && !rule.profile_setting ? ["Allowed traffic is not inspected (no security profile)"] : []),
+      ...(rule.log_setting ? [] : ["No logs are sent (no log profile)"]),
+    ];
+  };
+
+  planTool(
+    "plan_security_rule",
+    "Plan Security Rule Change",
+    "Creates, updates or deletes a security rule. Lists replace the current value. A new rule needs from, to, source, destination, application, service and rule_action; it goes to the bottom of its section unless `place` says otherwise. Without log_setting a new rule sends no logs, so use the profile of its neighbours.",
+    {
+      action,
+      name,
+      folder,
+      from: names.optional(),
+      to: names.optional(),
+      source: names.optional(),
+      destination: names.optional(),
+      source_user: names.optional(),
+      application: names.optional(),
+      service: names.optional(),
+      category: names.optional(),
+      rule_action: z.enum(["allow", "deny", "drop", "reset-client", "reset-server", "reset-both"]).optional(),
+      disabled: z.boolean().optional(),
+      log_setting: z.string().optional().describe("Log forwarding profile"),
+      profile_group: z.string().optional().describe("Security profile group"),
+      description,
+      tag: tags,
+      position: z.enum(["pre", "post"]).default("pre").describe("Section for a new rule"),
+      place: placement.optional().describe("Where to put a new rule"),
+    },
+    async ({ action: verb, name: wanted, folder: input, rule_action, profile_group, position, place, description: text, ...rest }) => {
+      const target = (await container(input)).folder;
+      const fields = defined({
+        ...rest,
+        description: text,
+        action: rule_action,
+        profile_setting: profile_group === undefined ? undefined : { group: [profile_group] },
+      });
+      if (verb !== "create" && place) throw new Error("Use plan_rule_move to move an existing rule.");
+      if (verb !== "delete") {
+        await requireAddresses([...(rest.source ?? []), ...(rest.destination ?? [])], target);
+        const zones = [...(rest.from ?? []), ...(rest.to ?? [])].filter((zone) => zone !== "any");
+        if (zones.length) {
+          const known = new Set((await client.list(NETWORK.zones, { folder: target })).map((zone) => zone.name));
+          const unknown = zones.filter((zone) => !known.has(zone));
+          if (unknown.length) throw new Error(`Unknown zones in ${target}: ${unknown.join(", ")}.`);
+        }
+      }
+      if (verb !== "create") return draft("security-rule", verb, wanted, target, fields, { warnings: ruleWarnings });
+
+      const missing = ["from", "to", "source", "destination", "application", "service", "action"].filter((key) => fields[key] === undefined);
+      if (missing.length) throw new Error(`A new rule needs: ${missing.map((key) => (key === "action" ? "rule_action" : key)).join(", ")}.`);
+      return draft("security-rule", verb, wanted, target, { source_user: ["any"], category: ["any"], log_end: true, ...fields }, {
+        warnings: ruleWarnings,
+        position,
+        place: place && (await resolvePlacement(place, target, position)),
+      });
+    },
+  );
+
+  const placementNames = new Map<string, string>();
+  const placementText = ({ destination, destination_rule }: Placement) =>
+    ({ top: "top of the section", bottom: "bottom of the section", before: "before rule", after: "after rule" })[destination] +
+    (destination_rule ? ` ${JSON.stringify(placementNames.get(destination_rule))}` : "");
+  const resolvePlacement = async ({ where, rule }: z.infer<typeof placement>, target: string, position: string): Promise<Placement> => {
+    if (rule === undefined) return { destination: where };
+    const reference = await own("security-rule", rule, target);
+    if (reference.position !== position) throw new Error(`"${rule}" is in the ${reference.position} section, not ${position}.`);
+    placementNames.set(String(reference.item.id), rule);
+    return { destination: where, destination_rule: String(reference.item.id) };
+  };
+
+  planTool(
+    "plan_rule_move",
+    "Plan Rule Move",
+    "Moves a security rule within its section (pre or post) of the folder. The first matching rule wins, so check with get_rules what the move overtakes.",
+    { name: z.string().min(1), folder, place: placement },
+    async ({ name: wanted, folder: input, place }) => {
+      const target = (await container(input)).folder;
+      if (place.rule === wanted) throw new Error("A rule can't be moved relative to itself.");
+      const { item, position } = await own("security-rule", wanted, target);
+      const resolved = await resolvePlacement(place, target, position ?? "pre");
+      const order = async () => (await fetchRules(client, "security", { folder: target })).filter((rule) => rule.folder === target).map((rule) => rule.id);
+      const before = await order();
+      const title = `Move security rule ${JSON.stringify(wanted)} in ${target}`;
+      return {
+        title,
+        folder: target,
+        changes: [`New place: ${placementText(resolved)} (${position}-rules)`],
+        impact: [await reach(target), NOT_LIVE],
+        warnings: ["The first matching rule wins"],
+        verify: async () => {
+          await unchanged("security-rule", item)();
+          if (JSON.stringify(await order()) !== JSON.stringify(before)) throw new Error("Rule order changed after the plan was made. Nothing was changed; create a new plan.");
+        },
+        run: (writer) => writer.moveRule(String(item.id), position ?? "pre", resolved),
+      };
+    },
+  );
+
+  planTool(
+    "plan_push",
+    "Plan Push",
+    "Pushes the candidate configuration to the firewalls. This is what changes live traffic. Covers only changes made by this service account, including unpushed ones from earlier sessions; changes made by people stay pending.",
+    { folders: z.array(z.string()).min(1).max(10), description: z.string().min(5).max(255).describe("Why, with the ticket number if there is one. Saved in the version history.") },
+    async ({ folders, description: text }) => {
+      const targets = [...new Set(await Promise.all(folders.map(async (input) => (await container(input)).folder)))];
+      const versions = async () => JSON.stringify(await client.list("/config/operations/v1/config-versions/running"));
+      const before = await versions();
+      await plans.settlePushes(client);
+      const unpushed = plans.unpushed();
+      const covered = new Set((await Promise.all(targets.map((target) => locations.subtree(target)))).flatMap((tree) => [...tree]));
+      const above = await Promise.all(
+        unpushed.map(async ({ folder: changed }) => {
+          const tree = await locations.subtree(changed);
+          return !covered.has(changed) && targets.some((target) => tree.has(target));
+        }),
+      );
+      const label = ({ title, job }: Change) => (job ? `${title} (push job ${job} started earlier, success not confirmed)` : title);
+      const included = unpushed.filter((change) => covered.has(change.folder)).map(label);
+      const others = unpushed.flatMap((change, index) =>
+        covered.has(change.folder) ? [] : [`${above[index] ? "in a parent folder, may be pushed too" : "not in the chosen folders"}: ${label(change)}`],
+      );
+      return {
+        title: `PUSH to firewalls in ${targets.join(", ")}`,
+        changes: included.length ? included : ["No changes from this session"],
+        impact: await Promise.all(targets.map(reach)),
+        warnings: ["CHANGES LIVE TRAFFIC", "Includes earlier unpushed changes of this service account", `Push description: ${JSON.stringify(text)}`, ...others],
+        verify: async () => {
+          if (JSON.stringify(plans.unpushed()) !== JSON.stringify(unpushed)) {
+            throw new Error("Other changes were made after this push was planned, so the user hasn't seen them. Nothing was pushed; create a new plan.");
+          }
+          if ((await versions()) !== before) throw new Error("Someone pushed a configuration after the plan was made. Nothing was pushed; create a new plan.");
+        },
+        run: async (writer) => {
+          const result = await writer.push(targets, text);
+          plans.markPushing([...covered], String(result.job_id ?? "unknown"));
+          return { ...result, next: "Follow get_job and its child jobs in list_jobs: a push to a firewall can fail while the parent job reports OK. Then compare get_running_versions." };
+        },
+      };
+    },
+  );
+
+  registerTool(
+    context,
+    "apply_plan",
+    "Apply Plan",
+    "[MODIFIES CONFIG] Carries out one plan. The server shows the user the exact change and does nothing without their confirmation. Everything except a push stays in the candidate configuration and does not affect traffic.",
+    { plan_id: z.uuid() },
+    { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
+    ({ plan_id }) => plans.apply(plan_id),
+  );
+}

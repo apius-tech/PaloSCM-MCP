@@ -1,0 +1,49 @@
+{
+  "name": "palo-scm-mcp",
+  "version": "2.2.0",
+  "private": true,
+  "description": "MCP server for Palo Alto Networks Strata Cloud Manager",
+  "author": "Apius Technologies SA",
+  "homepage": "https://github.com/apius-tech/PaloSCM-MCP#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/apius-tech/PaloSCM-MCP.git"
+  },
+  "bugs": "https://github.com/apius-tech/PaloSCM-MCP/issues",
+  "keywords": [
+    "mcp",
+    "palo-alto",
+    "strata-cloud-manager",
+    "firewall"
+  ],
+  "files": [
+    "dist"
+  ],
+  "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "main": "dist/index.js",
+  "bin": {
+    "palo-scm-mcp": "dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "test": "vitest run",
+    "typecheck": "tsc -p tsconfig.test.json",
+    "build:plugin": "npm run build && node scripts/build-plugin.js",
+    "prepare": "npm run build"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^25.9.13",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2"
+  }
+}
