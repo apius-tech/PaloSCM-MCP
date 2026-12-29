@@ -1,7 +1,7 @@
 import { BlockList, isIP } from "node:net";
 import { z } from "zod";
 import type { Item, Query, ScmClient } from "../api/client.js";
-import { OBJECTS } from "../api/resources.js";
+import { OBJECTS, RULEBASES } from "../api/resources.js";
 import { fetchRules } from "../api/rules.js";
 import { location, readTool, type Context } from "./shared.js";
 
@@ -53,7 +53,7 @@ export function withParentGroups(names: ReadonlySet<string>, groups: Item[]): Se
 
 /** Rules in `scope` that mention one of `names`. */
 export async function rulesUsing(client: ScmClient, scope: Query, names: ReadonlySet<string>) {
-  const rulebases = ["security", "nat", "decryption", "pbf"] as const;
+  const rulebases = Object.keys(RULEBASES) as Array<keyof typeof RULEBASES>;
   const perRulebase = await Promise.all(
     rulebases.map(async (rulebase) =>
       (await fetchRules(client, rulebase, scope)).flatMap((rule) => {

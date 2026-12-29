@@ -17,11 +17,13 @@ if (truncated || files.length < 5) throw new Error(`Only ${files.length} spec fi
 
 const published = new Set();
 for (const text of await Promise.all(files.map(async (path) => (await get(`https://raw.githubusercontent.com/${REPO}/master/${path}`)).text()))) {
-  for (const [, path] of text.matchAll(/^ {2}["']?(\/[^\s"':{]*[a-z])["']?:\s*$/gm)) published.add(path.split("/").at(-1));
+  // The base path, e.g. /config/network/v1, is part of the server URL.
+  const bases = [...text.matchAll(/^\s*-?\s*["']?url["']?:\s*["']?https:\/\/[^/\s"']+(\/[^\s"']*)?/gm)].map(([, base]) => (base ?? "").replace(/\/$/, ""));
+  for (const [, path] of text.matchAll(/^ {2}["']?(\/[^\s"':{]*[a-z])["']?:\s*$/gm)) for (const base of new Set(bases)) published.add(base + path);
 }
 
-const used = Object.values(resources).flatMap((group) => (typeof group === "object" && !Array.isArray(group) ? Object.values(group) : []));
-const missing = used.filter((path) => !published.has(path.split("/").at(-1)));
+const used = Object.values(resources).flatMap((group) => (typeof group === "object" && !Array.isArray(group) ? Object.values(group) : [])).concat(resources.MATCH_LISTS.map(resources.matchListPath));
+const missing = used.filter((path) => !published.has(path));
 if (used.length < 50) throw new Error("Could not read the resource list");
 console.log(`${files.length} spec files, ${published.size} published resources, ${used.length} used here, ${missing.length} missing`);
 for (const path of missing) console.log(`::error::${path} is no longer in the published specs`);

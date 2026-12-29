@@ -28,7 +28,7 @@ const LABELS: Record<Resource, string> = {
   "security-rule": "security rule",
 };
 /** Object types that can carry a tag, with the word shown to the user. */
-const TAGGED = { addresses: "address", "address-groups": "address group", services: "service", "service-groups": "service group" } as const;
+const TAGGED = { addresses: "address", "address-groups": "address group", services: "service", "service-groups": "service group", "dynamic-user-groups": "dynamic user group" } as const;
 // Tag colours the API accepts.
 const COLORS = [
   "Red", "Green", "Blue", "Yellow", "Copper", "Orange", "Purple", "Gray", "Light Green", "Cyan", "Light Gray", "Blue Gray", "Lime",
@@ -58,6 +58,8 @@ const mayMatch = (group: Item, tags: string[]) => {
 };
 const isWideService = ({ protocol }: Item): boolean =>
   Object.values((protocol ?? {}) as Record<string, Item>).some(({ port }) => typeof port === "string" && isWide(port));
+/** Tag names in a filter such as "'prod' and (web or 'my tag')". Also yields its operators, which is harmless. */
+const filterTags = (filter: string) => [...filter.matchAll(/'([^']*)'|"([^"]*)"|[^\s()'"]+/g)].map(([all, single, double]) => single ?? double ?? all);
 const NOT_LIVE = "Not live until a push";
 const name = z.string().min(1).max(63);
 const NEW_NAME = /^[A-Za-z0-9_][A-Za-z0-9 _.-]*$/;
@@ -159,8 +161,8 @@ export function registerWriteTools(context: Context, plans: Plans): void {
       if (resource === "tag") {
         for (const type of Object.keys(TAGGED) as Array<keyof typeof TAGGED>) {
           for (const item of await client.list(OBJECTS[type], { folder: child })) {
-            const filter = (item.dynamic as { filter?: unknown } | undefined)?.filter;
-            if (tagsOf(item).includes(wanted) || (typeof filter === "string" && filter.includes(wanted))) holders.add(`${TAGGED[type]} ${item.name}`);
+            const filter = (item.dynamic as { filter?: unknown } | undefined)?.filter ?? item.filter;
+            if (tagsOf(item).includes(wanted) || (typeof filter === "string" && filterTags(filter).includes(wanted))) holders.add(`${TAGGED[type]} ${item.name}`);
           }
         }
       } else {
@@ -206,7 +208,7 @@ export function registerWriteTools(context: Context, plans: Plans): void {
       const title = `Create ${label} ${JSON.stringify(wanted)} in ${target}`;
       const where = options.place && placementText(options.place);
       // No rule can use an item that does not exist yet.
-      const joins = resource === "security-rule" ? [] : (await usage(resource, wanted, target, tagsOf(body), false)).warnings;
+      const joins = resource !== "address" && resource !== "address-group" ? [] : (await usage(resource, wanted, target, tagsOf(body), false)).warnings;
       return {
         title,
         folder: target,

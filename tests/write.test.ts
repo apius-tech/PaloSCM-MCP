@@ -609,6 +609,23 @@ describe("services and tags", () => {
     expect((await call("plan_tag", remove)).text).toContain("security rule r2");
   });
 
+  it("finds the only use of an object in any kind of rule", async () => {
+    const { call, db } = await withServices();
+    db["/config/identity/v1/authentication-rules"] = [{ id: uuid(46), name: "auth", ...at, service: ["all-tcp"], tag: ["prod"], source: ["spare"] }];
+    for (const [tool, name] of [["plan_service", "all-tcp"], ["plan_tag", "prod"], ["plan_address", "spare"]]) {
+      expect((await call(tool, { action: "delete", name, ...at })).text).toContain("authentication rule auth");
+    }
+  });
+
+  it("compares whole tag names and knows dynamic user groups", async () => {
+    const { call, db } = await withServices();
+    const remove = { action: "delete", name: "prod", ...at };
+    db[GROUPS].push({ id: uuid(47), name: "dyn", ...at, dynamic: { filter: "'prod-stage' or 'not prod'" } });
+    expect((await call("plan_tag", remove)).failed).toBe(false);
+    db["/config/objects/v1/dynamic-user-groups"] = [{ id: uuid(48), name: "staff", ...at, filter: "(prod or 'x')" }];
+    expect((await call("plan_tag", remove)).text).toContain("dynamic user group staff");
+  });
+
   it.each([
     ["a bad port", "plan_service", { action: "create", name: "x", protocol: "tcp", port: "99999" }, "not a valid list of ports"],
     ["a reversed range", "plan_service", { action: "update", name: "web", port: "90-80" }, "not a valid list of ports"],
@@ -627,7 +644,7 @@ describe("services and tags", () => {
     expect(writes).toEqual([]);
   });
 
-  it.each([["443", 1], ["80,8000-8001", 3], ["0-65535", 65536], ["", undefined], ["80,", undefined], ["80 ", undefined], ["1-2-3", undefined], ["65536", undefined]])(
+  it.each([["443", 1], ["80,8000-8001", 3], ["1-20000,10001-30000,5", 30000], ["0-65535", 65536], ["", undefined], ["80,", undefined], ["80 ", undefined], ["1-2-3", undefined], ["65536", undefined]])(
     "countPorts(%j) is %j",
     (value, count) => expect(countPorts(value)).toBe(count),
   );
