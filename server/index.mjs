@@ -72,9 +72,17 @@ var HOSTS = {
   strata: "https://api.strata.paloaltonetworks.com",
   sase: "https://api.sase.paloaltonetworks.com"
 };
+function origin(host) {
+  if (Object.hasOwn(HOSTS, host))
+    return HOSTS[host];
+  const [, number, region] = /^panel-(\d{1,2})\.([a-z][a-z-]{0,30})$/.exec(host) ?? [];
+  if (!region)
+    throw new Error(`Unknown API host: ${host}`);
+  return `https://paas-${number}.prod.${region}.panorama.paloaltonetworks.com`;
+}
 var TIMEOUT_MS = 3e4;
 var RETRYABLE = /* @__PURE__ */ new Set([429, 502, 503, 504]);
-var SAFE_PATH = /^(\/[A-Za-z0-9_-]+)+(:[a-z]+)?$/;
+var SAFE_PATH = /^(\/(v\d+\.\d+|[A-Za-z0-9_-]+))+(:[a-z]+)?$/;
 var ApiError = class extends Error {
   status;
   constructor(status, message) {
@@ -151,11 +159,12 @@ var Transport = class {
   async send(method, path, { query = {}, body: payload, mutates = false, ...options } = {}) {
     if (!SAFE_PATH.test(path))
       throw new Error(`Refused unsafe API path: ${path}`);
-    const url = new URL(HOSTS[options.host ?? "strata"] + path);
+    const url = new URL(origin(options.host ?? "strata") + path);
     for (const [key, value] of Object.entries(query)) {
       if (value !== void 0)
         url.searchParams.set(key, String(value));
     }
+    const lastAttempt = options.retry === false ? 0 : 2;
     let reauthenticated = false;
     for (let attempt = 0; ; attempt++) {
       const token = await this.accessToken();
@@ -165,7 +174,7 @@ var Transport = class {
         response = await fetch(url, {
           method,
           redirect: "error",
-          signal: AbortSignal.timeout(TIMEOUT_MS),
+          signal: AbortSignal.timeout(options.timeoutMs ?? TIMEOUT_MS),
           headers: {
             ...options.headers,
             Authorization: `Bearer ${token}`,
@@ -179,7 +188,7 @@ var Transport = class {
         if (mutates) {
           throw new Error("The connection failed while changing SCM, so the change may or may not have been made. Check the current state before trying again.");
         }
-        if (attempt >= 2)
+        if (attempt >= lastAttempt)
           throw new Error(`SCM API unreachable: ${error instanceof Error ? error.message : error}`);
         await this.backoff(attempt);
         continue;
@@ -192,7 +201,7 @@ var Transport = class {
         continue;
       }
       const repeatable = mutates ? response.status === 429 : RETRYABLE.has(response.status);
-      if (!repeatable || attempt >= 2)
+      if (!repeatable || attempt >= lastAttempt)
         throw new ApiError(response.status, errorText(response.status, body));
       await this.backoff(attempt);
     }
@@ -204,7 +213,7 @@ var Transport = class {
 
 // dist/api/client.js
 var PAGE_SIZE = 1e3;
-var READ_PATH = /^(\/[A-Za-z0-9_-]+)+$/;
+var READ_PATH = /^(\/(v\d+\.\d+|[A-Za-z0-9_-]+))+$/;
 var SEARCHES = { incidents: "/incidents/v1/search" };
 var ScmClient = class {
   transport;
@@ -256,6 +265,9 @@ var Locations = class {
     }
     return this.cache;
   }
+  async isKnown(folder2) {
+    return (await this.load()).folders.some(({ name: name2 }) => name2 === folder2);
+  }
   /** The folder and everything below it. */
   async subtree(folder2) {
     const { folders } = await this.load();
@@ -301,6 +313,67 @@ var Locations = class {
     throw new Error(`Unknown folder or firewall "${input}". Folders: ${containers.map((f) => f.name).join(", ")}. Firewalls: ${names2(devices)}.`);
   }
 };
+
+// dist/api/pending.js
+var VERSIONS = "/config/operations/v1/config-versions";
+var PANEL_VERSIONS = "/api/sase/config/v1.0/audit/config-versions";
+var PANEL_HOSTS = 20;
+var TIMEOUT_MS2 = 1e4;
+var PendingChanges = class {
+  client;
+  region;
+  host;
+  constructor(client, region) {
+    this.client = client;
+    this.region = region;
+  }
+  async list() {
+    if (!this.region)
+      throw new Error("SCM_REGION is not set");
+    const { data } = await this.client.get(VERSIONS, { limit: 1 });
+    const latest = data?.[0];
+    if (typeof latest?.id !== "number")
+      throw new Error("SCM did not report its latest configuration version");
+    if (!this.host || !await this.knows(this.host, latest).catch(() => false))
+      this.host = await this.findHost(latest, this.region);
+    const answer = await this.client.get(`${PANEL_VERSIONS}/compare/version`, { from: latest.id }, this.options(this.host));
+    const result = answer?.result?.["@status"] === "success" ? answer.result.result : void 0;
+    if (result === "No changes found")
+      return [];
+    const entry = result?.entry;
+    const entries = Array.isArray(entry) ? entry : entry ? [entry] : [];
+    if (!entries.length)
+      throw new Error("SCM returned the pending changes in an unknown format");
+    return entries.map(parse);
+  }
+  /** The panel of a tenant runs on one of several numbered hosts. The right one knows our latest version. */
+  findHost(latest, region) {
+    const attempts = Array.from({ length: PANEL_HOSTS }, async (_, index) => {
+      const host = `panel-${index + 1}.${region}`;
+      if (!await this.knows(host, latest))
+        throw new Error("Not this tenant's host");
+      return host;
+    });
+    return Promise.any(attempts).catch(() => {
+      throw new Error("SCM's panel API did not answer");
+    });
+  }
+  async knows(host, latest) {
+    const fingerprint = (item) => JSON.stringify([item?.id, item?.date, item?.admin, item?.description]);
+    const versions = await this.client.get(PANEL_VERSIONS, { limit: 1, offset: 0 }, this.options(host));
+    return Array.isArray(versions) && fingerprint(versions[0]) === fingerprint(latest);
+  }
+  options = (host) => ({ host, timeoutMs: TIMEOUT_MS2, retry: false });
+};
+function parse(entry) {
+  const { admin, loc, operations, objecttype, objectname, timestamp } = entry;
+  const fields = [admin, loc, operations, objecttype, objectname];
+  if (!fields.every((field) => typeof field === "string" && field !== "")) {
+    throw new Error("SCM returned the pending changes in an unknown format");
+  }
+  const [account, location2, operation, type, name2] = fields;
+  return { account, location: location2, operation, type, name: name2, ...typeof timestamp === "string" ? { time: timestamp } : {} };
+}
 
 // dist/tools/config.js
 import { z as z2 } from "zod";
@@ -642,16 +715,57 @@ function registerLoggingTools(context) {
 import { z as z4 } from "zod";
 var limit = z4.number().int().min(1).max(200).default(20);
 var offset = z4.number().int().min(0).default(0);
+var WAIT_MS = 45e3;
+var POLL_MS = 5e3;
+function pushResult(id, jobs) {
+  const main = jobs.find((job) => String(job.id) === id);
+  if (!main)
+    throw new Error(`No push job ${id} among the latest 200 jobs.`);
+  if (String(main.parent_id ?? "0") !== "0")
+    throw new Error(`Job ${id} covers a single firewall. Use its main job: ${main.parent_id}.`);
+  const state = (job) => job.result_str === "OK" && job.status_str === "FIN" ? "succeeded" : job.result_str === "PEND" ? "running" : "failed";
+  const firewalls = jobs.filter((job) => String(job.parent_id) === id).map((job) => ({ serial: String(job.device_name), state: state(job), status: job.status_str, started: job.start_ts, ended: job.end_ts || void 0, details: job.summary }));
+  const states = firewalls.map((firewall) => firewall.state);
+  const overall = state(main) !== "succeeded" ? state(main) : !states.length || states.includes("running") ? "running" : states.includes("failed") ? "failed" : "succeeded";
+  return { job_id: id, state: overall, description: main.description, firewalls };
+}
 function registerOperationsTools(context) {
-  const { client, locations } = context;
+  const { client, locations, pending } = context;
   const base = "/config/operations/v1";
   readTool(context, "list_jobs", "List Jobs", "Recent SCM jobs (pushes, validations), newest first, with result and errors.", { limit, offset }, (query) => client.get(`${base}/jobs`, query));
   readTool(context, "get_job", "Get Job", "Status and details of one SCM job.", { job_id: z4.string().regex(/^\d+$/) }, ({ job_id }) => client.get(`${base}/jobs/${job_id}`));
+  readTool(context, "get_push_result", "Get Push Result", "Result of a push on every firewall it went to. Waits up to 45 seconds; call it again while the state is running, usually for 2-3 minutes.", { job_id: z4.string().regex(/^\d+$/).describe("Job ID of the push, not of a single firewall") }, async ({ job_id }) => {
+    const deadline = Date.now() + WAIT_MS;
+    for (; ; ) {
+      const { data } = await client.get(`${base}/jobs`, { limit: 200 });
+      const result = pushResult(job_id, data ?? []);
+      if (result.state !== "running" || Date.now() + POLL_MS > deadline) {
+        const devices = await client.list("/config/setup/v1/devices").catch(() => []);
+        return {
+          ...result,
+          firewalls: result.firewalls.map(({ serial, ...rest }) => ({
+            firewall: devices.find((device) => device.name === serial)?.hostname ?? serial,
+            ...rest
+          }))
+        };
+      }
+      await new Promise((resolve) => setTimeout(resolve, POLL_MS));
+    }
+  });
+  readTool(context, "list_pending_changes", "List Pending Changes", "Changes made in SCM but not pushed to the firewalls yet, by all accounts: who, where, what. Relies on an undocumented SCM API; an error means unknown, not empty.", {}, async () => {
+    try {
+      const items = await pending.list();
+      return { total: items.length, items: items.slice(0, 500) };
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : error;
+      throw new Error(`Pending changes are unknown: ${reason}. Check them in SCM: Configuration > Operations > Config Version Snapshots.`);
+    }
+  });
   readTool(context, "list_config_versions", "List Config Versions", "History of pushed configuration versions: who, when, scope and description.", { limit, offset }, async (query) => {
     const { data = [] } = await client.get(`${base}/config-versions`, query);
     return { ...data.length === query.limit ? { next_offset: query.offset + query.limit } : {}, items: data };
   });
-  readTool(context, "get_running_versions", "Get Running Versions", "Configuration version each firewall is running now. A firewall behind the others has missed a push.", {}, () => client.list(`${base}/config-versions/running`));
+  readTool(context, "get_running_versions", "Get Running Versions", "Configuration version last sent to each firewall. SCM reports it before the firewall has finished, so confirm a push with get_push_result.", {}, () => client.list(`${base}/config-versions/running`));
   readTool(context, "list_local_config_versions", "List Local Config Versions", "Versions of the firewall's own local configuration, which SCM does not manage. Useful when a firewall behaves differently than SCM shows.", { firewall: z4.string().describe("Firewall hostname or serial number") }, async ({ firewall }) => {
     const { query } = await locations.resolve(firewall);
     if (!query.device)
@@ -841,7 +955,7 @@ function layout(facts, reserved) {
   }
   return rows.map((row) => row.trimEnd());
 }
-function confirmationPages({ title, changes, impact, warnings }) {
+function confirmationPages({ title, changes, impact, warnings, tooLarge }) {
   const safe = (text) => text.replace(/\s*[\r\n\u2028\u2029]+\s*/g, " \u23CE ").replace(/[\p{Cc}\p{Cf}▶↳]/gu, "");
   const facts = [safe(title), ...warnings.map((line) => `\u26A0\uFE0F ${safe(line)}`), ...impact.map(safe), ...changes.map(safe)];
   const single = layout(facts, 0);
@@ -850,7 +964,7 @@ function confirmationPages({ title, changes, impact, warnings }) {
   const rows = layout(facts, width("\u25B6 [12/12, Accept = APPLY] "));
   const count = Math.ceil(rows.length / ROWS);
   if (count > MAX_PAGES)
-    throw new Error("This change is too large to review in a dialog. Nothing was changed; split it into smaller ones.");
+    throw new Error(`This change is too large to review in a dialog. Nothing was changed. ${tooLarge ?? "Split it into smaller ones."}`);
   return Array.from({ length: count }, (_, index) => {
     const step = index === count - 1 ? "Accept = APPLY" : "Accept = next";
     return `${COUNTER} [${index + 1}/${count}, ${step}] ${rows.slice(index * ROWS, (index + 1) * ROWS).join("\n")}`;
@@ -867,6 +981,10 @@ var Plans = class {
   constructor(server, writer) {
     this.server = server;
     this.writer = writer;
+  }
+  /** The account whose changes a push covers. */
+  account() {
+    return this.writer.account();
   }
   unpushed() {
     return [...this.changes];
@@ -1085,7 +1203,7 @@ var placement = z8.object({ where: z8.enum(["top", "bottom", "before", "after"])
 var isLiteral = (value) => parseAddress(value) !== void 0;
 var defined = (item) => Object.fromEntries(Object.entries(item).filter(([, value]) => value !== void 0));
 function registerWriteTools(context, plans) {
-  const { client, locations } = context;
+  const { client, locations, pending } = context;
   const planTool = (toolName, title, text, shape, handler) => registerTool(context, toolName, title, `[PLAN ONLY] ${text} Changes nothing by itself: returns a plan for apply_plan.`, shape, { readOnlyHint: true, destructiveHint: false, idempotentHint: true }, async (args) => plans.add(await handler(args)));
   const container = async (input) => {
     const scope = await locations.resolve(input);
@@ -1414,36 +1532,119 @@ function registerWriteTools(context, plans) {
       run: (writer) => writer.moveRule(String(item.id), position ?? "pre", resolved)
     };
   });
+  const unconfirmed = ({ title, job }) => `${title} (push job ${job} started earlier, success not confirmed)`;
+  const concerns = (change, entry) => change.folder === entry.location && change.title.includes(JSON.stringify(entry.name));
+  const fromScm = async (relation, session) => {
+    let all;
+    try {
+      all = await pending.list();
+    } catch {
+      return void 0;
+    }
+    const account = await plans.account();
+    const groups = /* @__PURE__ */ new Map();
+    const notes = [];
+    const approved = [];
+    let others = 0;
+    for (const entry of all) {
+      const { account: author, location: location2, operation, type, name: changed } = entry;
+      const inFolder = await relation(location2);
+      const unclear = inFolder === "above" || inFolder === "outside" && !await locations.isKnown(location2);
+      if (inFolder === "outside" && !unclear)
+        continue;
+      const line = `${operation} ${type} ${JSON.stringify(changed)} in ${location2}`;
+      if (!author.toLowerCase().split(/[\s,;]+/).includes(account.toLowerCase())) {
+        if (!session.some((change) => concerns(change, entry))) {
+          others++;
+          continue;
+        }
+        approved.push(entry);
+        notes.push(`May be pushed too: ${line}, changed here and then by ${author}`);
+        continue;
+      }
+      approved.push(entry);
+      if (unclear)
+        notes.push(`May be pushed too: ${line}`);
+      else {
+        const kind = `${operation} ${type}`;
+        const key = JSON.stringify([kind, location2]);
+        const group = groups.get(key) ?? { kind, location: location2, names: [] };
+        group.names.push(JSON.stringify(changed));
+        groups.set(key, group);
+      }
+    }
+    const count = [...groups.values()].reduce((sum, { names: names2 }) => sum + names2.length, 0);
+    const changes = [...groups.values()].map(({ kind, location: location2, names: names2 }) => names2.length === 1 ? `${kind} ${names2[0]} in ${location2}` : `${kind} in ${location2}: ${names2.join(", ")}`);
+    let unlisted = 0;
+    for (const change of session) {
+      if (await relation(change.folder) === "outside")
+        continue;
+      if (change.job)
+        notes.push(unconfirmed(change));
+      else if (!all.some((entry) => concerns(change, entry)))
+        unlisted++;
+    }
+    if (unlisted)
+      notes.push(`Changes made here that SCM doesn't list as pending: ${unlisted}. Fine if you undid them`);
+    return {
+      changes: [
+        count ? `Sends ${count === 1 ? "1 change" : `${count} changes`}: ${changes[0]}` : "Sends no changes: nothing of this account is pending here",
+        ...changes.slice(1),
+        ...others ? [`Stays pending: ${others} by other accounts`] : []
+      ],
+      notes,
+      approved
+    };
+  };
+  const fromSession = async (relation, session) => {
+    const changes = [];
+    const notes = ["FULL LIST UNKNOWN. Check it in SCM: Configuration > Operations > Config Version Snapshots", "Older unpushed changes of this account are pushed too"];
+    for (const change of session) {
+      const label = change.job ? unconfirmed(change) : change.title;
+      const where = await relation(change.folder);
+      if (where === "included")
+        changes.push(label);
+      if (where === "above")
+        notes.push(`May be pushed too: ${label}`);
+    }
+    return { changes: changes.length ? changes : ["No changes from this session"], notes, approved: [] };
+  };
   planTool("plan_push", "Plan Push", "Pushes the candidate configuration to the firewalls. This is what changes live traffic. Covers only changes made by this service account, including unpushed ones from earlier sessions; changes made by people stay pending.", { folders: z8.array(z8.string()).min(1).max(10), description: z8.string().min(5).max(255).describe("Why, with the ticket number if there is one. Saved in the version history.") }, async ({ folders, description: text }) => {
     const targets = [...new Set(await Promise.all(folders.map(async (input) => (await container(input)).folder)))];
-    const versions = async () => JSON.stringify(await client.list("/config/operations/v1/config-versions/running"));
-    const before = await versions();
     await plans.settlePushes(client);
     const unpushed = plans.unpushed();
     const covered = new Set((await Promise.all(targets.map((target) => locations.subtree(target)))).flatMap((tree) => [...tree]));
-    const above = await Promise.all(unpushed.map(async ({ folder: changed }) => {
+    const versions = async () => {
+      const running = await client.list("/config/operations/v1/config-versions/running");
+      return JSON.stringify(running.filter(({ device }) => covered.has(String(device))));
+    };
+    const before = await versions();
+    const relation = async (changed) => {
+      if (covered.has(changed))
+        return "included";
       const tree = await locations.subtree(changed);
-      return !covered.has(changed) && targets.some((target) => tree.has(target));
-    }));
-    const label = ({ title, job }) => job ? `${title} (push job ${job} started earlier, success not confirmed)` : title;
-    const included = unpushed.filter((change) => covered.has(change.folder)).map(label);
-    const others = unpushed.flatMap((change, index) => covered.has(change.folder) ? [] : [`${above[index] ? "in a parent folder, may be pushed too" : "not in the chosen folders"}: ${label(change)}`]);
+      return targets.some((target) => tree.has(target)) ? "above" : "outside";
+    };
+    const { changes, notes, approved } = await fromScm(relation, unpushed) ?? await fromSession(relation, unpushed);
+    const listed = JSON.stringify([changes, notes, approved]);
     return {
       title: `PUSH to firewalls in ${targets.join(", ")}`,
-      changes: included.length ? included : ["No changes from this session"],
+      changes: [...changes, `Push description: ${JSON.stringify(text)}`],
       impact: await Promise.all(targets.map(reach)),
-      warnings: ["CHANGES LIVE TRAFFIC", "Includes earlier unpushed changes of this service account", `Push description: ${JSON.stringify(text)}`, ...others],
+      warnings: ["CHANGES LIVE TRAFFIC", ...notes],
+      tooLarge: "Review and push it in SCM, or choose fewer folders.",
       verify: async () => {
-        if (JSON.stringify(plans.unpushed()) !== JSON.stringify(unpushed)) {
-          throw new Error("Other changes were made after this push was planned, so the user hasn't seen them. Nothing was pushed; create a new plan.");
+        const now = await fromScm(relation, plans.unpushed()) ?? await fromSession(relation, plans.unpushed());
+        if (JSON.stringify(plans.unpushed()) !== JSON.stringify(unpushed) || JSON.stringify([now.changes, now.notes, now.approved]) !== listed) {
+          throw new Error("The list of changes is no longer the one the user approved. Nothing was pushed; create a new plan.");
         }
         if (await versions() !== before)
-          throw new Error("Someone pushed a configuration after the plan was made. Nothing was pushed; create a new plan.");
+          throw new Error("Someone pushed a configuration to these firewalls after the plan was made. Nothing was pushed; create a new plan.");
       },
       run: async (writer) => {
         const result = await writer.push(targets, text);
         plans.markPushing([...covered], String(result.job_id ?? "unknown"));
-        return { ...result, next: "Follow get_job and its child jobs in list_jobs: a push to a firewall can fail while the parent job reports OK. Then compare get_running_versions." };
+        return { ...result, next: "Call get_push_result with this job_id until its state is no longer running, and tell the user the result for every firewall." };
       }
     };
   });
@@ -1485,15 +1686,19 @@ var ScmWriter = class {
   async moveRule(id, rulebase, placement2) {
     await this.send("POST", `${itemPath("security-rule", id)}:move`, { ...placement2, rulebase });
   }
+  /** The service account, whose changes a push covers. */
+  account() {
+    return this.transport.account();
+  }
   /** Pushes only changes made by this service account; without `admin` SCM would push everyone's. */
   async push(folders, description2) {
-    const admin = [await this.transport.account()];
+    const admin = [await this.account()];
     return await this.send("POST", "/config/operations/v1/config-versions/candidate:push", { folders, description: description2, admin });
   }
 };
 
 // dist/server.js
-var VERSION = "2.2.2";
+var VERSION = "2.3.0";
 function fromEnvironment() {
   const transport = new Transport();
   return {
@@ -1504,7 +1709,7 @@ function fromEnvironment() {
 }
 function createServer({ client, region, writer } = fromEnvironment()) {
   const server = new McpServer({ name: "palo-scm", version: VERSION });
-  const context = { server, client, locations: new Locations(client), region };
+  const context = { server, client, locations: new Locations(client), pending: new PendingChanges(client, region), region };
   registerSetupTools(context);
   registerConfigTools(context);
   registerSearchTools(context);

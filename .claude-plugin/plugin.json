@@ -1,6 +1,6 @@
 {
   "name": "palo-scm",
-  "version": "2.2.2",
+  "version": "2.3.0",
   "displayName": "Palo SCM MCP",
   "description": "Inspect and manage Palo Alto Networks firewalls in Strata Cloud Manager from Claude: rules, objects, network, incidents, unused and overly broad rules. Read-only by default; every change needs your approval.",
   "author": {
