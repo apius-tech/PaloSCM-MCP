@@ -13,7 +13,12 @@ plugin=build/plugin
 dry_run=false
 if [[ "${1:-}" == "--dry-run" ]]; then dry_run=true; fi
 
-version_of() { node -p 'JSON.parse(require("fs").readFileSync(0)).version'; }
+version_of() { # Accepts only x.y.z: the value is used in arithmetic and as a tag name.
+  node -e '
+    const { version } = JSON.parse(require("fs").readFileSync(0));
+    if (!/^(0|[1-9]\d{0,5})(\.(0|[1-9]\d{0,5})){2}$/.test(version)) throw new Error("Invalid version in plugin.json");
+    console.log(version);'
+}
 
 stamp() { # Writes a version into the built plugin.
   # shellcheck disable=SC2016
