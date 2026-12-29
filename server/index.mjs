@@ -54,16 +54,16 @@ async function loadCredentials(env = process.env) {
 }
 
 // dist/api/redact.js
-var SECRET_KEY = /^key$|passw|secret|psk|pre_?shared|private_?key|passphrase|phash|community|auth_?code|token/i;
-function redact(value) {
+var SECRET_KEY = /^key$|passw|secret|psk|pre_?shared|(private|api|auth|encryption|shared)[_-]?key|passphrase|phash|community|auth_?code|token|authorization|credential|cookie/i;
+function redact(value, secret = false) {
   if (Array.isArray(value))
-    return value.map(redact);
-  if (value === null || typeof value !== "object")
-    return value;
-  return Object.fromEntries(Object.entries(value).map(([key, item]) => [
-    key,
-    typeof item === "string" && item && SECRET_KEY.test(key) ? "***" : redact(item)
-  ]));
+    return value.map((item) => redact(item, secret));
+  if (value === null || typeof value !== "object") {
+    return secret && (typeof value === "number" || typeof value === "string" && value) ? "***" : value;
+  }
+  const { name: name2 } = value;
+  const secretPair = typeof name2 === "string" && SECRET_KEY.test(name2);
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, redact(item, secret || SECRET_KEY.test(key) || secretPair && key === "value")]));
 }
 
 // dist/api/transport.js
@@ -270,6 +270,12 @@ var Locations = class {
       }
     }
     return below;
+  }
+  /** Folders (not firewalls) in the subtree, starting with the folder itself. */
+  async foldersUnder(folder2) {
+    const [below, { folders }] = await Promise.all([this.subtree(folder2), this.load()]);
+    const firewalls = new Set(folders.filter(({ type }) => type === "on-prem").map(({ name: name2 }) => String(name2)));
+    return [...below].filter((name2) => !firewalls.has(name2));
   }
   /** Firewalls that inherit configuration from this folder, at any depth. */
   async firewallsUnder(folder2) {
@@ -811,6 +817,8 @@ var ROW_WIDTH = 72;
 var MAX_PAGES = 12;
 var width = (text) => [...text].reduce((sum, char) => sum + (char.codePointAt(0) >= 4352 ? 2 : 1), 0);
 var SEPARATOR = "  |  ";
+var COUNTER = "\u25B6";
+var CONTINUED = "\u21B3 ";
 function layout(facts, reserved) {
   const rows = [];
   const room = () => ROW_WIDTH - ((rows.length - 1) % ROWS === 0 ? reserved : 0);
@@ -822,11 +830,11 @@ function layout(facts, reserved) {
     }
     rows.push("");
     for (const word of fact.split(/(?<= )/)) {
-      if (rows.at(-1) && !fits(word.trimEnd()))
-        rows.push("");
+      if (rows.at(-1) !== "" && rows.at(-1) !== CONTINUED && !fits(word.trimEnd()))
+        rows.push(CONTINUED);
       for (const char of word) {
         if (!fits(char.trim()))
-          rows.push("");
+          rows.push(CONTINUED);
         rows[rows.length - 1] += char;
       }
     }
@@ -834,18 +842,18 @@ function layout(facts, reserved) {
   return rows.map((row) => row.trimEnd());
 }
 function confirmationPages({ title, changes, impact, warnings }) {
-  const safe = (text) => text.replace(/\s*[\r\n\u2028\u2029]+\s*/g, " \u23CE ").replace(/[\p{Cc}\p{Cf}]/gu, "");
+  const safe = (text) => text.replace(/\s*[\r\n\u2028\u2029]+\s*/g, " \u23CE ").replace(/[\p{Cc}\p{Cf}▶↳]/gu, "");
   const facts = [safe(title), ...warnings.map((line) => `\u26A0\uFE0F ${safe(line)}`), ...impact.map(safe), ...changes.map(safe)];
   const single = layout(facts, 0);
   if (single.length <= ROWS)
     return [single.join("\n")];
-  const rows = layout(facts, "[12/12, Accept = APPLY] ".length);
+  const rows = layout(facts, width("\u25B6 [12/12, Accept = APPLY] "));
   const count = Math.ceil(rows.length / ROWS);
   if (count > MAX_PAGES)
     throw new Error("This change is too large to review in a dialog. Nothing was changed; split it into smaller ones.");
   return Array.from({ length: count }, (_, index) => {
     const step = index === count - 1 ? "Accept = APPLY" : "Accept = next";
-    return `[${index + 1}/${count}, ${step}] ${rows.slice(index * ROWS, (index + 1) * ROWS).join("\n")}`;
+    return `${COUNTER} [${index + 1}/${count}, ${step}] ${rows.slice(index * ROWS, (index + 1) * ROWS).join("\n")}`;
   });
 }
 var Plans = class {
@@ -1006,8 +1014,12 @@ var LABELS = {
 };
 var ORDER = [...new Set(Object.values(LABELS))];
 var HIDDEN = /* @__PURE__ */ new Set(["id", "name", "folder", "position", "policy_type"]);
+var ADDRESS_KINDS = { ip_netmask: "", ip_range: "range ", ip_wildcard: "wildcard ", fqdn: "domain " };
+var isTyped = (value) => typeof value === "object" && value !== null && "kind" in value && "value" in value;
 function view(item) {
   const entries = Object.entries(item).filter(([key, value]) => !HIDDEN.has(key) && value !== void 0).map(([key, value]) => {
+    if (key in ADDRESS_KINDS)
+      return [LABELS[key], { kind: ADDRESS_KINDS[key], value }];
     const group = value?.group;
     return [LABELS[key] ?? key, key === "profile_setting" && Array.isArray(group) ? group : value];
   });
@@ -1019,6 +1031,8 @@ function show(value) {
     return "none";
   if (typeof value === "boolean")
     return value ? "yes" : "no";
+  if (isTyped(value))
+    return value.kind + show(value.value);
   if (Array.isArray(value))
     return value.length ? value.map(show).join(", ") : "none";
   return typeof value === "string" && /^[\w.:/$-]+$/.test(value) ? value : JSON.stringify(value);
@@ -1049,6 +1063,8 @@ var PATHS = {
   "security-rule": RULEBASES.security
 };
 var LABELS2 = { address: "address", "address-group": "address group", "security-rule": "security rule" };
+var HUGE = "Covers (almost) every address: rules that use it become open";
+var dynamicWarning = (names2) => names2.length ? [`Members of dynamic groups not checked: ${names2.join(", ")}`] : [];
 var NOT_LIVE = "Not live until a push";
 var name = z8.string().min(1).max(63);
 var NEW_NAME = /^[A-Za-z0-9_][A-Za-z0-9 _.-]*$/;
@@ -1107,6 +1123,21 @@ function registerWriteTools(context, plans) {
     if (unknown.length)
       throw new Error(`Not defined in ${target} or its parents: ${unknown.join(", ")}. Create them first or fix the names.`);
   };
+  const usage = async (wanted, target) => {
+    const groups = /* @__PURE__ */ new Set();
+    const rules = /* @__PURE__ */ new Map();
+    for (const child of await locations.foldersUnder(target)) {
+      const names2 = withParentGroups(/* @__PURE__ */ new Set([wanted]), await client.list(OBJECTS["address-groups"], { folder: child }));
+      for (const entry of names2)
+        if (entry !== wanted)
+          groups.add(entry);
+      for (const rule of await rulesUsing(client, { folder: child }, names2)) {
+        rules.set(JSON.stringify([rule.rulebase, rule.folder, rule.rule]), `${rule.rulebase} rule ${rule.rule}`);
+      }
+    }
+    return { groups: [...groups], rules: [...rules.values()] };
+  };
+  const summary = (items) => `${items.slice(0, 8).join(", ")}${items.length > 8 ? ` and ${items.length - 8} more` : ""}`;
   const draft = async (resource, verb, wanted, target, fields, options = {}) => {
     const label = LABELS2[resource];
     const impact = [await reach(target), NOT_LIVE];
@@ -1140,13 +1171,11 @@ function registerWriteTools(context, plans) {
     const { item } = await own(resource, wanted, target);
     const id = String(item.id);
     if (verb === "delete") {
-      const groups = await client.list(OBJECTS["address-groups"], { folder: target });
       if (resource !== "security-rule") {
-        const all = withParentGroups(/* @__PURE__ */ new Set([wanted]), groups);
-        const rules = await rulesUsing(client, { folder: target }, all);
-        const users = [...[...all].filter((entry) => entry !== wanted).map((entry) => `group ${entry}`), ...rules.map((rule) => `${rule.rulebase} rule ${rule.rule}`)];
+        const { groups, rules } = await usage(wanted, target);
+        const users = [...groups.map((entry) => `group ${entry}`), ...rules];
         if (users.length)
-          throw new Error(`"${wanted}" is still used by: ${users.slice(0, 20).join(", ")}${users.length > 20 ? ` and ${users.length - 20} more` : ""}.`);
+          throw new Error(`"${wanted}" is still used by: ${summary(users)}.`);
       }
       const title2 = `Delete ${label} ${JSON.stringify(wanted)} from ${target}`;
       const { id: _id2, ...shown } = item;
@@ -1167,6 +1196,10 @@ function registerWriteTools(context, plans) {
     if (!changes.length)
       throw new Error("This update would change nothing.");
     const title = `Update ${label} ${JSON.stringify(wanted)} in ${target}`;
+    if (resource !== "security-rule") {
+      const { rules } = await usage(wanted, target);
+      impact.push(rules.length ? `Used by ${rules.length} rules: ${summary(rules)}` : "Not used by any rule");
+    }
     return {
       title,
       folder: target,
@@ -1180,6 +1213,18 @@ function registerWriteTools(context, plans) {
       }
     };
   };
+  const openAddresses = async (values, target) => {
+    const list = Array.isArray(values) ? values.map(String) : [];
+    const literal = list.some((value) => value === "any" || isLiteral(value) && isHuge(value));
+    if (list.every((value) => value === "any" || isLiteral(value)))
+      return { open: literal, dynamic: [] };
+    const [addresses, groups] = await Promise.all(["addresses", "address-groups"].map((type) => client.list(OBJECTS[type], { folder: target })));
+    const huge = addresses.filter((item) => [item.ip_netmask, item.ip_range, item.ip_wildcard].some((value) => typeof value === "string" && isHuge(value)));
+    const containing = (items) => withParentGroups(new Set(items.map((item) => String(item.name))), groups);
+    const open = containing(huge);
+    const dynamic = containing(groups.filter((group) => group.dynamic !== void 0));
+    return { open: literal || list.some((value) => open.has(value)), dynamic: list.filter((value) => dynamic.has(value)) };
+  };
   planTool("plan_address", "Plan Address Change", "Creates, updates or deletes an address object. Give exactly one of ip_netmask, ip_range, fqdn when creating.", { action, name, folder, ip_netmask: z8.string().optional(), ip_range: z8.string().optional(), fqdn: z8.string().optional(), description, tag: tags }, async ({ action: verb, name: wanted, folder: input, description: text, tag, ...values }) => {
     const target = (await container(input)).folder;
     const value = defined(values);
@@ -1190,9 +1235,16 @@ function registerWriteTools(context, plans) {
       if (entry !== void 0 && !isLiteral(String(entry)))
         throw new Error(`"${entry}" is not a valid IP address, subnet (as /prefix) or range.`);
     }
+    if (value.fqdn !== void 0 && !/^(?=.*[a-z])[a-z0-9_-]+(\.[a-z0-9_-]+)+\.?$/i.test(String(value.fqdn))) {
+      throw new Error(`"${value.fqdn}" is not a domain name.`);
+    }
     return draft("address", verb, wanted, target, defined({ ...value, description: text, tag }), {
       // A new value may be of a different type, so the old one has to go.
-      replaces: count ? ["ip_netmask", "ip_range", "ip_wildcard", "fqdn"] : []
+      replaces: count ? ["ip_netmask", "ip_range", "ip_wildcard", "fqdn"] : [],
+      warnings: async (after) => [
+        ...[after.ip_netmask, after.ip_range, after.ip_wildcard].some((entry) => typeof entry === "string" && isHuge(entry)) ? [HUGE] : [],
+        ...tag ? ["Tags can move this address into or out of dynamic groups"] : []
+      ]
     });
   });
   planTool("plan_address_group", "Plan Address Group Change", "Creates, updates or deletes a static address group. To edit members use add_members/remove_members; `members` replaces the whole list.", {
@@ -1226,25 +1278,20 @@ function registerWriteTools(context, plans) {
       throw new Error(`"any" can't be a group member.`);
     if (verb !== "delete")
       await requireAddresses(add_members ?? members ?? [], target);
-    return draft("address-group", verb, wanted, target, defined({ static: list, description: text, tag }), { replaces: list ? ["dynamic"] : [] });
+    return draft("address-group", verb, wanted, target, defined({ static: list, description: text, tag }), {
+      replaces: list ? ["dynamic"] : [],
+      warnings: async (after) => {
+        const { open, dynamic } = await openAddresses(after.static, target);
+        return [...open ? [HUGE] : [], ...dynamicWarning(dynamic)];
+      }
+    });
   });
-  const openAddresses = async (values, target) => {
-    const list = Array.isArray(values) ? values.map(String) : [];
-    if (list.some((value) => value === "any" || isLiteral(value) && isHuge(value)))
-      return true;
-    if (list.every(isLiteral))
-      return false;
-    const [addresses, groups] = await Promise.all(["addresses", "address-groups"].map((type) => client.list(OBJECTS[type], { folder: target })));
-    const huge = addresses.filter((item) => [item.ip_netmask, item.ip_range, item.ip_wildcard].some((value) => typeof value === "string" && isHuge(value)));
-    const open = withParentGroups(new Set(huge.map((item) => String(item.name))), groups);
-    return list.some((value) => open.has(value));
-  };
   const ruleWarnings = async (rule, target) => {
     const has = (key) => Array.isArray(rule[key]) && rule[key].includes("any");
     const [source, destination] = await Promise.all([openAddresses(rule.source, target), openAddresses(rule.destination, target)]);
     const open = [
-      ...source || rule.negate_source === true ? ["source"] : [],
-      ...destination || rule.negate_destination === true ? ["destination"] : [],
+      ...source.open || rule.negate_source === true ? ["source"] : [],
+      ...destination.open || rule.negate_destination === true ? ["destination"] : [],
       ...["application", "service"].filter(has)
     ];
     const allow = rule.action === "allow" && rule.disabled !== true;
@@ -1252,6 +1299,7 @@ function registerWriteTools(context, plans) {
     return [
       ...allow && wide ? [`Very broad: any (or almost) in ${open.join(", ")}`] : [],
       ...allow && !rule.profile_setting ? ["Allowed traffic is not inspected (no security profile)"] : [],
+      ...allow ? dynamicWarning([.../* @__PURE__ */ new Set([...source.dynamic, ...destination.dynamic])]) : [],
       ...rule.log_setting ? [] : ["No logs are sent (no log profile)"]
     ];
   };
@@ -1419,7 +1467,7 @@ var ScmWriter = class {
 };
 
 // dist/server.js
-var VERSION = "2.2.0";
+var VERSION = "2.2.1";
 function fromEnvironment() {
   const transport = new Transport();
   return {
