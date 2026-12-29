@@ -1,0 +1,6 @@
+palo-scm-mcp
+Copyright (c) 2026 Apius Technologies SA
+
+Knowledge of Strata Cloud Manager API endpoints and their quirks was drawn in part from
+scm-harbourmaster-mcp (https://github.com/silverbacksecurity/scm-harbourmaster-mcp),
+licensed under the Apache License 2.0. No code was copied from it.

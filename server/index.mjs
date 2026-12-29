@@ -1,0 +1,1450 @@
+#!/usr/bin/env node
+
+// dist/index.js
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+
+// dist/server.js
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+
+// dist/config.js
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+var run = promisify(execFile);
+function loadRegion(env = process.env) {
+  const region = env.SCM_REGION?.trim().toLowerCase();
+  if (!region)
+    return void 0;
+  if (!/^[a-z][a-z-]*$/.test(region))
+    throw new Error("SCM_REGION must be a region name such as de or americas.");
+  return region;
+}
+var writeEnabled = (env = process.env) => env.SCM_ALLOW_WRITE === "true";
+var KEYCHAIN_SERVICE = "PaloSCM-MCP";
+async function readSecret(command, args) {
+  try {
+    const { stdout } = await run(command, args, { timeout: 3e4 });
+    return stdout.trim();
+  } catch {
+    return "";
+  }
+}
+async function loadCredentials(env = process.env) {
+  const tsgId = env.SCM_TSG_ID?.trim() ?? "";
+  const clientId = env.SCM_CLIENT_ID?.trim() ?? "";
+  if (!/^\d+$/.test(tsgId))
+    throw new Error("SCM_TSG_ID is missing or not a number.");
+  if (!clientId)
+    throw new Error("SCM_CLIENT_ID is missing.");
+  let clientSecret = env.SCM_CLIENT_SECRET?.trim() ?? "";
+  const opRef = env.SCM_SECRET_OP_REF?.trim() ?? "";
+  if (!clientSecret && opRef) {
+    if (!opRef.startsWith("op://"))
+      throw new Error("SCM_SECRET_OP_REF must start with op://");
+    clientSecret = await readSecret("op", ["read", opRef]);
+    if (!clientSecret)
+      throw new Error("Could not read the client secret from 1Password. Unlock 1Password (approve its prompt) and try again.");
+  }
+  if (!clientSecret && process.platform === "darwin") {
+    clientSecret = await readSecret("security", ["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", clientId, "-w"]);
+  }
+  if (!clientSecret) {
+    throw new Error(`No client secret: set SCM_CLIENT_SECRET or SCM_SECRET_OP_REF, or add a "${KEYCHAIN_SERVICE}" keychain item.`);
+  }
+  return { tsgId, clientId, clientSecret };
+}
+
+// dist/api/redact.js
+var SECRET_KEY = /^key$|passw|secret|psk|pre_?shared|private_?key|passphrase|phash|community|auth_?code|token/i;
+function redact(value) {
+  if (Array.isArray(value))
+    return value.map(redact);
+  if (value === null || typeof value !== "object")
+    return value;
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [
+    key,
+    typeof item === "string" && item && SECRET_KEY.test(key) ? "***" : redact(item)
+  ]));
+}
+
+// dist/api/transport.js
+var TOKEN_URL = "https://auth.apps.paloaltonetworks.com/oauth2/access_token";
+var HOSTS = {
+  strata: "https://api.strata.paloaltonetworks.com",
+  sase: "https://api.sase.paloaltonetworks.com"
+};
+var TIMEOUT_MS = 3e4;
+var RETRYABLE = /* @__PURE__ */ new Set([429, 502, 503, 504]);
+var SAFE_PATH = /^(\/[A-Za-z0-9_-]+)+(:[a-z]+)?$/;
+var ApiError = class extends Error {
+  status;
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+};
+function errorText(status, body) {
+  let detail = body.slice(0, 300);
+  try {
+    const json = JSON.parse(body);
+    const first = json._errors?.[0];
+    detail = [first?.message, first?.details?.errorType, json.error?.message, json.errorMessage].filter((part) => typeof part === "string" && part).join(" \u2014 ") || detail;
+  } catch {
+  }
+  const hint = status === 403 ? " (the service account's role doesn't allow this)" : "";
+  return `SCM API returned HTTP ${status}${hint}: ${detail}`;
+}
+var Transport = class {
+  load;
+  retryDelayMs;
+  credentials;
+  token;
+  tokenRequest;
+  constructor(load = () => loadCredentials(), retryDelayMs = 500) {
+    this.load = load;
+    this.retryDelayMs = retryDelayMs;
+  }
+  async requestToken() {
+    this.credentials ??= this.load();
+    let credentials;
+    try {
+      credentials = await this.credentials;
+    } catch (error) {
+      this.credentials = void 0;
+      throw error;
+    }
+    const { tsgId, clientId, clientSecret } = credentials;
+    const response = await fetch(TOKEN_URL, {
+      method: "POST",
+      redirect: "error",
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+      headers: {
+        Authorization: `Basic ${Buffer.from(`${clientId}:${clientSecret}`).toString("base64")}`,
+        "Content-Type": "application/x-www-form-urlencoded"
+      },
+      body: new URLSearchParams({ grant_type: "client_credentials", scope: `tsg_id:${tsgId}` })
+    });
+    if (!response.ok) {
+      this.credentials = void 0;
+      throw new ApiError(response.status, `SCM login failed (HTTP ${response.status}). Check the client ID, secret and TSG ID.`);
+    }
+    const body = await response.json();
+    this.token = { value: body.access_token, expiresAt: Date.now() + ((body.expires_in ?? 900) - 60) * 1e3 };
+    return body.access_token;
+  }
+  /** Login of the service account, which SCM records as the author of changes. */
+  async account() {
+    await this.accessToken();
+    return (await this.credentials).clientId;
+  }
+  accessToken() {
+    if (this.token && Date.now() < this.token.expiresAt)
+      return Promise.resolve(this.token.value);
+    this.tokenRequest ??= this.requestToken().finally(() => {
+      this.tokenRequest = void 0;
+    });
+    return this.tokenRequest;
+  }
+  /**
+   * One authenticated request. `mutates` marks calls that change SCM: after a network
+   * error or 5xx it's unknown whether they ran, so they are never repeated.
+   */
+  async send(method, path, { query = {}, body: payload, mutates = false, ...options } = {}) {
+    if (!SAFE_PATH.test(path))
+      throw new Error(`Refused unsafe API path: ${path}`);
+    const url = new URL(HOSTS[options.host ?? "strata"] + path);
+    for (const [key, value] of Object.entries(query)) {
+      if (value !== void 0)
+        url.searchParams.set(key, String(value));
+    }
+    let reauthenticated = false;
+    for (let attempt = 0; ; attempt++) {
+      const token = await this.accessToken();
+      let response;
+      let body;
+      try {
+        response = await fetch(url, {
+          method,
+          redirect: "error",
+          signal: AbortSignal.timeout(TIMEOUT_MS),
+          headers: {
+            ...options.headers,
+            Authorization: `Bearer ${token}`,
+            Accept: "application/json",
+            ...payload === void 0 ? {} : { "Content-Type": "application/json" }
+          },
+          body: payload
+        });
+        body = await response.text();
+      } catch (error) {
+        if (mutates) {
+          throw new Error("The connection failed while changing SCM, so the change may or may not have been made. Check the current state before trying again.");
+        }
+        if (attempt >= 2)
+          throw new Error(`SCM API unreachable: ${error instanceof Error ? error.message : error}`);
+        await this.backoff(attempt);
+        continue;
+      }
+      if (response.ok)
+        return redact(body ? JSON.parse(body) : null);
+      if (response.status === 401 && !reauthenticated) {
+        reauthenticated = true;
+        this.token = void 0;
+        continue;
+      }
+      const repeatable = mutates ? response.status === 429 : RETRYABLE.has(response.status);
+      if (!repeatable || attempt >= 2)
+        throw new ApiError(response.status, errorText(response.status, body));
+      await this.backoff(attempt);
+    }
+  }
+  backoff(attempt) {
+    return new Promise((resolve) => setTimeout(resolve, this.retryDelayMs * 2 ** attempt));
+  }
+};
+
+// dist/api/client.js
+var PAGE_SIZE = 1e3;
+var READ_PATH = /^(\/[A-Za-z0-9_-]+)+$/;
+var SEARCHES = { incidents: "/incidents/v1/search" };
+var ScmClient = class {
+  transport;
+  constructor(transport = new Transport()) {
+    this.transport = transport;
+  }
+  /** GET one resource. Secrets in the response are already masked. */
+  get(path, query = {}, options = {}) {
+    if (!READ_PATH.test(path))
+      return Promise.reject(new Error(`Refused unsafe API path: ${path}`));
+    return this.transport.send("GET", path, { ...options, query });
+  }
+  /** Runs one of the allowed POST searches. */
+  search(name2, body, options = {}) {
+    if (!Object.hasOwn(SEARCHES, name2))
+      return Promise.reject(new Error(`Unknown search: ${name2}`));
+    return this.transport.send("POST", SEARCHES[name2], { ...options, body: JSON.stringify(body) });
+  }
+  /** GET every page of a list endpoint. */
+  async list(path, query = {}) {
+    const items = [];
+    for (; ; ) {
+      const body = await this.get(path, { ...query, limit: PAGE_SIZE, offset: items.length });
+      if (Array.isArray(body))
+        return body;
+      const page2 = body.data ?? [];
+      items.push(...page2);
+      if (page2.length === 0 || page2.length < PAGE_SIZE && items.length >= (body.total ?? 0))
+        return items;
+    }
+  }
+};
+
+// dist/api/locations.js
+var CACHE_MS = 5 * 6e4;
+var Locations = class {
+  client;
+  cache;
+  constructor(client) {
+    this.client = client;
+  }
+  async load() {
+    if (!this.cache || Date.now() - this.cache.at > CACHE_MS) {
+      const [folders, devices] = await Promise.all([
+        this.client.list("/config/setup/v1/folders"),
+        this.client.list("/config/setup/v1/devices")
+      ]);
+      this.cache = { at: Date.now(), folders, devices };
+    }
+    return this.cache;
+  }
+  /** The folder and everything below it. */
+  async subtree(folder2) {
+    const { folders } = await this.load();
+    const below = /* @__PURE__ */ new Set([folder2]);
+    for (let grown = true; grown; ) {
+      grown = false;
+      for (const { name: name2, parent } of folders) {
+        if (below.has(String(parent)) && !below.has(String(name2))) {
+          below.add(String(name2));
+          grown = true;
+        }
+      }
+    }
+    return below;
+  }
+  /** Firewalls that inherit configuration from this folder, at any depth. */
+  async firewallsUnder(folder2) {
+    const [below, { devices }] = await Promise.all([this.subtree(folder2), this.load()]);
+    return devices.filter((device) => below.has(String(device.folder))).map((device) => String(device.hostname ?? device.name));
+  }
+  async resolve(input) {
+    const wanted = input.trim().toLowerCase();
+    const matches = (...values) => values.some((value) => typeof value === "string" && value.toLowerCase() === wanted);
+    const { folders, devices } = await this.load();
+    const containers = folders.filter((folder3) => folder3.type !== "on-prem");
+    const folder2 = containers.find((f) => matches(f.name)) ?? containers.find((f) => matches(f.display_name));
+    if (folder2)
+      return { name: String(folder2.name), folder: String(folder2.name), query: { folder: String(folder2.name) } };
+    const found = devices.filter((device) => matches(device.name, device.hostname, device.display_name));
+    if (found.length === 1) {
+      const [{ name: name2, folder: parent }] = found;
+      return { name: String(name2), folder: String(parent), query: { device: String(name2) } };
+    }
+    const names2 = (items) => items.map((item) => `${item.hostname} (${item.name})`).join(", ");
+    if (found.length > 1)
+      throw new Error(`"${input}" matches several firewalls: ${names2(found)}. Use the hostname or serial number.`);
+    throw new Error(`Unknown folder or firewall "${input}". Folders: ${containers.map((f) => f.name).join(", ")}. Firewalls: ${names2(devices)}.`);
+  }
+};
+
+// dist/tools/config.js
+import { z as z2 } from "zod";
+
+// dist/api/resources.js
+var paths = (base, names2) => Object.fromEntries(names2.map((name2) => [name2, `${base}/${name2}`]));
+var OBJECTS = paths("/config/objects/v1", [
+  "addresses",
+  "address-groups",
+  "services",
+  "service-groups",
+  "tags",
+  "applications",
+  "application-filters",
+  "application-groups",
+  "external-dynamic-lists",
+  "schedules",
+  "regions",
+  "dynamic-user-groups",
+  "hip-objects",
+  "hip-profiles",
+  "log-forwarding-profiles",
+  "syslog-server-profiles",
+  "http-server-profiles"
+]);
+var NETWORK = paths("/config/network/v1", [
+  "zones",
+  "ethernet-interfaces",
+  "aggregate-interfaces",
+  "layer2-subinterfaces",
+  "layer3-subinterfaces",
+  "loopback-interfaces",
+  "tunnel-interfaces",
+  "vlan-interfaces",
+  "logical-routers",
+  "ike-gateways",
+  "ipsec-tunnels",
+  "ike-crypto-profiles",
+  "ipsec-crypto-profiles",
+  "gre-tunnels",
+  "dhcp-interfaces",
+  "dns-proxies",
+  "interface-management-profiles",
+  "zone-protection-profiles",
+  "lldp-profiles",
+  "bgp-address-family-profiles",
+  "bgp-auth-profiles",
+  "bgp-filtering-profiles",
+  "bgp-redistribution-profiles",
+  "bgp-route-maps",
+  "bgp-route-map-redistributions",
+  "ospf-auth-profiles",
+  "route-community-lists",
+  "route-path-access-lists"
+]);
+var SECURITY_PROFILES = paths("/config/security/v1", [
+  "profile-groups",
+  "anti-spyware-profiles",
+  "vulnerability-protection-profiles",
+  "wildfire-anti-virus-profiles",
+  "url-access-profiles",
+  "url-categories",
+  "file-blocking-profiles",
+  "dns-security-profiles",
+  "data-filtering-profiles",
+  "decryption-profiles",
+  "decryption-exclusions",
+  "ssl-decryption-settings",
+  "dos-protection-profiles"
+]);
+var DEVICE_SETTINGS = paths("/config/device/v1", [
+  "general-settings",
+  "management-interface",
+  "service-settings",
+  "service-route",
+  "authentication-settings",
+  "session-settings",
+  "session-timeouts",
+  "tcp-settings",
+  "content-id-settings",
+  "vpn-settings",
+  "update-schedule",
+  "motd-banner-settings",
+  "ha-devices",
+  "device-redistribution-collector"
+]);
+var IDENTITY = paths("/config/identity/v1", [
+  "authentication-profiles",
+  "authentication-sequences",
+  "authentication-portals",
+  "ldap-server-profiles",
+  "radius-server-profiles",
+  "tacacs-server-profiles",
+  "saml-server-profiles",
+  "kerberos-server-profiles",
+  "certificates",
+  "certificate-profiles",
+  "tls-service-profiles",
+  "trusted-certificate-authorities",
+  "local-users",
+  "local-user-groups"
+]);
+var RULEBASES = {
+  security: "/config/security/v1/security-rules",
+  nat: "/config/network/v1/nat-rules",
+  decryption: "/config/security/v1/decryption-rules",
+  "app-override": "/config/security/v1/app-override-rules",
+  authentication: "/config/identity/v1/authentication-rules",
+  pbf: "/config/network/v1/pbf-rules",
+  qos: "/config/network/v1/qos-policy-rules",
+  dos: "/config/security/v1/dos-protection-rules",
+  sdwan: "/config/network/v1/sdwan-rules"
+};
+var MATCH_LISTS = ["system", "config", "userid", "globalprotect", "hipmatch", "iptag"];
+var matchListPath = (name2) => `/config/network/v1/${name2}-match-list`;
+
+// dist/api/rules.js
+async function fetchRules(client, rulebase, scope) {
+  const path = RULEBASES[rulebase];
+  const load = async (position) => (await client.list(path, { ...scope, position })).map((rule) => ({ position, ...rule }));
+  const rules = scope.device ? await load("pre") : (await Promise.all([load("pre"), load("post")])).flat();
+  return rules.map((rule, index) => ({ order: index + 1, ...rule }));
+}
+
+// dist/tools/shared.js
+import { z } from "zod";
+var location = z.string().min(1).describe('Folder (e.g. "Branch-FW", "All") or firewall hostname/serial. Results include inherited items.');
+var paging = {
+  filter: z.string().optional().describe("Keep only items containing this text anywhere (case-insensitive)"),
+  own_only: z.boolean().default(false).describe("Only items defined in this folder itself (for a firewall: in its folder), without inherited ones"),
+  names_only: z.boolean().default(false).describe("Return only names and where each item is defined"),
+  limit: z.number().int().min(1).max(500).default(50),
+  offset: z.number().int().min(0).default(0)
+};
+function page(items, options, scope) {
+  const text = options.filter?.toLowerCase();
+  const matching = items.filter((item) => (!options.own_only || !item.snippet && (item.folder === scope?.folder || item.device === scope?.name)) && (!text || JSON.stringify(item).toLowerCase().includes(text)));
+  const end = options.offset + options.limit;
+  const shown = matching.slice(options.offset, end);
+  return {
+    total: matching.length,
+    ...end < matching.length ? { next_offset: end } : {},
+    items: options.names_only ? shown.map(({ name: name2, folder: folder2, snippet, device }) => ({ name: name2, folder: folder2, snippet, device })) : shown
+  };
+}
+function registerTool({ server }, name2, title, description2, shape, hints, handler) {
+  const callback = async (args) => {
+    try {
+      const result = await handler(args);
+      return { content: [{ type: "text", text: JSON.stringify(result) }] };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return { isError: true, content: [{ type: "text", text: `Error: ${message}` }] };
+    }
+  };
+  server.registerTool(name2, { title, description: description2, inputSchema: z.object(shape), annotations: { title, ...hints, openWorldHint: true } }, callback);
+}
+function readTool(context, name2, title, description2, shape, handler) {
+  registerTool(context, name2, title, `[READ-ONLY] ${description2}`, shape, { readOnlyHint: true, destructiveHint: false, idempotentHint: true }, handler);
+}
+
+// dist/tools/config.js
+function registerConfigTools(context) {
+  const { client, locations } = context;
+  const resourceTool = (name2, title, description2, resources, paged = true) => readTool(context, name2, title, `${description2} Reads the candidate configuration, which can contain changes not pushed yet.`, { type: z2.enum(Object.keys(resources)), location, ...paging }, async ({ type, location: input, ...options }) => {
+    const scope = await locations.resolve(input);
+    const items = paged ? await client.list(resources[type], scope.query) : await client.get(resources[type], scope.query);
+    return page(items, options, scope);
+  });
+  resourceTool("get_objects", "Get Objects", "Address, service, tag, application, EDL, HIP and log/syslog/HTTP profile objects.", OBJECTS);
+  resourceTool("get_network", "Get Network Config", "Zones, interfaces, logical routers, IKE/IPsec, DNS proxy, DHCP and routing profiles.", NETWORK);
+  resourceTool("get_security_profiles", "Get Security Profiles", "Threat, URL, file, DNS, decryption and DoS profiles, and profile groups.", SECURITY_PROFILES);
+  resourceTool("get_device_settings", "Get Device Settings", "Device-level settings: general, management interface, DNS/NTP, service routes, sessions, updates.", DEVICE_SETTINGS, false);
+  resourceTool("get_identity", "Get Identity Config", "Authentication and server profiles, certificates and local users. Secrets are masked.", IDENTITY);
+  readTool(context, "get_rules", "Get Rules", "Policy rules in evaluation order (pre rules, then post rules), including inherited rules. In a folder view, 'default' and 'Web-Security-Default' from All are empty SCM templates that never reach a firewall. Reads the candidate configuration.", {
+    rulebase: z2.enum(Object.keys(RULEBASES)).default("security"),
+    location,
+    position: z2.enum(["pre", "post", "both"]).default("both"),
+    ...paging
+  }, async ({ rulebase, location: input, position, ...options }) => {
+    const scope = await locations.resolve(input);
+    const rules = await fetchRules(client, rulebase, scope.query);
+    return page(rules.filter((rule) => position === "both" || rule.position === position), options, scope);
+  });
+}
+
+// dist/tools/incidents.js
+import { z as z3 } from "zod";
+var SEVERITIES = ["Critical", "High", "Warning", "Informational"];
+var PRODUCTS = ["NGFW", "Posture", "Prisma Access"];
+var SUMMARY_PAGE = 100;
+var SUMMARY_MAX_PAGES = 20;
+var filters = {
+  status: z3.enum(["Raised", "Cleared", "any"]).default("Raised").describe("Raised = still open"),
+  severity: z3.array(z3.enum(SEVERITIES)).optional(),
+  product: z3.array(z3.enum(PRODUCTS)).optional().describe("Posture = best-practice findings, NGFW = firewall health"),
+  code: z3.string().regex(/^[A-Z0-9_]+$/).optional().describe("Incident code from summarize_incidents"),
+  raised_last_days: z3.number().int().min(1).max(180).optional().describe("Default: the last 180 days, the most SCM returns")
+};
+var time = (value) => typeof value === "number" && value > 0 ? new Date(value).toISOString() : void 0;
+function prune(value) {
+  if (Array.isArray(value)) {
+    const items = value.map(prune).filter((item) => item !== void 0);
+    return items.length ? items : void 0;
+  }
+  if (value === null || value === "")
+    return void 0;
+  if (typeof value !== "object")
+    return value;
+  const entries = Object.entries(value).filter(([key]) => !key.includes("_locale_")).map(([key, item]) => [key, key.endsWith("_time") ? time(item) : prune(item)]).filter(([, item]) => item !== void 0);
+  return entries.length ? Object.fromEntries(entries) : void 0;
+}
+function affected(incident) {
+  const objects = [incident.primary_impacted_objects, incident.related_impacted_objects].flatMap((group) => group?.generic_objects ?? []);
+  return [...new Set(objects.map((object) => `${object.type}: ${object.name ?? object.id}`))];
+}
+function registerIncidentTools(context) {
+  const { client, region } = context;
+  const headers = () => {
+    if (!region)
+      throw new Error("Set SCM_REGION to your tenant's data region (e.g. de, uk, americas). SCM returns an empty list for a wrong region.");
+    return { "X-PANW-Region": region };
+  };
+  const search = (options, page2, size) => {
+    const rules = [];
+    if (options.status !== "any")
+      rules.push({ property: "status", operator: "in", values: [options.status] });
+    if (options.severity?.length)
+      rules.push({ property: "severity", operator: "in", values: options.severity });
+    if (options.product?.length)
+      rules.push({ property: "product", operator: "in", values: options.product });
+    if (options.code)
+      rules.push({ property: "code", operator: "in", values: [options.code] });
+    if (options.raised_last_days)
+      rules.push({ property: "raised_time", operator: "last_n_days", values: [options.raised_last_days] });
+    return client.search("incidents", { filter: { rules }, pagination: { page_size: size, page_number: page2, order_by: [{ property: "updated_time", order: "desc" }] } }, { headers: headers() });
+  };
+  readTool(context, "summarize_incidents", "Summarize Incidents", "Counts SCM incidents by code, severity and product, with one example title each. Start here: there can be hundreds of open incidents, mostly posture findings. Pass a code to list_incidents for the details.", filters, async (options) => {
+    const first = await search(options, 1, SUMMARY_PAGE);
+    const { total_count, page_count } = first.header.pagination;
+    const pages = Array.from({ length: Math.min(page_count, SUMMARY_MAX_PAGES) - 1 }, (_, index) => index + 2);
+    const incidents = [...first.data];
+    for (let i = 0; i < pages.length; i += 5) {
+      const batch = await Promise.all(pages.slice(i, i + 5).map((page2) => search(options, page2, SUMMARY_PAGE)));
+      incidents.push(...batch.flatMap((result) => result.data));
+    }
+    const groups = /* @__PURE__ */ new Map();
+    for (const { code, title, severity, product, updated_time } of incidents) {
+      const key = JSON.stringify([code, severity, product]);
+      const group = groups.get(key) ?? { code, severity, product, count: 0, latest: time(updated_time), example: title };
+      group.count++;
+      groups.set(key, group);
+    }
+    const order = (severity) => SEVERITIES.indexOf(severity);
+    return {
+      region,
+      total: total_count,
+      ...incidents.length < total_count ? { counted: incidents.length } : {},
+      groups: [...groups.values()].sort((a, b) => order(a.severity) - order(b.severity) || b.count - a.count)
+    };
+  });
+  readTool(context, "list_incidents", "List Incidents", "SCM incidents, most recently updated first, with the objects they affect. Use get_incident for the description and remediation.", { ...filters, page: z3.number().int().min(1).default(1), page_size: z3.number().int().min(1).max(100).default(20) }, async ({ page: page2, page_size, ...options }) => {
+    const { header, data } = await search(options, page2, page_size);
+    return {
+      region,
+      total: header.pagination.total_count,
+      ...page2 < header.pagination.page_count ? { next_page: page2 + 1 } : {},
+      items: data.map((incident) => ({
+        incident_id: incident.incident_id,
+        title: incident.title,
+        code: incident.code,
+        severity: incident.severity,
+        status: incident.status,
+        product: incident.product,
+        category: incident.category,
+        raised: time(incident.raised_time),
+        updated: time(incident.updated_time),
+        cleared: time(incident.cleared_time),
+        acknowledged: incident.acknowledged,
+        affected: affected(incident)
+      }))
+    };
+  });
+  readTool(context, "get_incident", "Get Incident", "Description, evidence, remediation and related alerts of one incident.", { incident_id: z3.string().regex(/^[A-Za-z0-9_-]+$/).describe("incident_id from list_incidents") }, async ({ incident_id }) => {
+    const body = await client.get(`/incidents/v1/details/${incident_id}`, {}, { headers: headers() });
+    const incident = "header" in body || Array.isArray(body.data) ? body.data?.[0] : body;
+    if (!incident)
+      throw new Error(`Incident ${incident_id} was not found in region "${region}".`);
+    return prune(incident);
+  });
+}
+
+// dist/tools/logging.js
+function registerLoggingTools(context) {
+  const { client, locations } = context;
+  readTool(context, "get_logging", "Get Logging Overview", "Where logs go for a folder or firewall: log forwarding profiles and their targets, syslog/HTTP servers, log match lists (system, config, GlobalProtect...) and which profile the enabled security rules use. Does not show log collectors set locally on a firewall.", { location }, async ({ location: input }) => {
+    const { name: name2, query } = await locations.resolve(input);
+    const [profiles, syslog, http, rules, ...lists] = await Promise.all([
+      client.list(OBJECTS["log-forwarding-profiles"], query),
+      client.list(OBJECTS["syslog-server-profiles"], query),
+      client.list(OBJECTS["http-server-profiles"], query),
+      fetchRules(client, "security", query),
+      ...MATCH_LISTS.map((list) => client.list(matchListPath(list), query))
+    ]);
+    const usage = {};
+    for (const rule of rules) {
+      if (rule.disabled)
+        continue;
+      const profile = typeof rule.log_setting === "string" ? rule.log_setting : "(no log forwarding profile)";
+      usage[profile] = (usage[profile] ?? 0) + 1;
+    }
+    return {
+      location: name2,
+      enabled_rules_by_log_forwarding_profile: usage,
+      log_forwarding_profiles: profiles.map((profile) => ({
+        name: profile.name,
+        folder: profile.folder,
+        targets: (profile.match_list ?? []).map((match) => ({
+          log_type: match.log_type,
+          filter: match.filter,
+          cloud_or_panorama: match.send_to_panorama ?? false,
+          syslog: match.send_syslog,
+          http: match.send_http
+        }))
+      })),
+      syslog_server_profiles: syslog,
+      http_server_profiles: http,
+      match_lists: Object.fromEntries(MATCH_LISTS.map((list, index) => [list, lists[index]]))
+    };
+  });
+  readTool(context, "get_sls_forwarding", "Get Strata Logging Service Forwarding", "Profiles that forward logs from Strata Logging Service to external syslog, HTTPS or e-mail receivers such as a SIEM.", {}, async () => {
+    const types = ["syslog", "https", "email"];
+    const results = await Promise.all(types.map((type) => client.get(`/logging-service/logforwarding/v1/${type}-profiles`, {}, { host: "sase" })));
+    return Object.fromEntries(types.map((type, index) => [type, results[index].profiles ?? results[index]]));
+  });
+}
+
+// dist/tools/operations.js
+import { z as z4 } from "zod";
+var limit = z4.number().int().min(1).max(200).default(20);
+var offset = z4.number().int().min(0).default(0);
+function registerOperationsTools(context) {
+  const { client, locations } = context;
+  const base = "/config/operations/v1";
+  readTool(context, "list_jobs", "List Jobs", "Recent SCM jobs (pushes, validations), newest first, with result and errors.", { limit, offset }, (query) => client.get(`${base}/jobs`, query));
+  readTool(context, "get_job", "Get Job", "Status and details of one SCM job.", { job_id: z4.string().regex(/^\d+$/) }, ({ job_id }) => client.get(`${base}/jobs/${job_id}`));
+  readTool(context, "list_config_versions", "List Config Versions", "History of pushed configuration versions: who, when, scope and description.", { limit, offset }, async (query) => {
+    const { data = [] } = await client.get(`${base}/config-versions`, query);
+    return { ...data.length === query.limit ? { next_offset: query.offset + query.limit } : {}, items: data };
+  });
+  readTool(context, "get_running_versions", "Get Running Versions", "Configuration version each firewall is running now. A firewall behind the others has missed a push.", {}, () => client.list(`${base}/config-versions/running`));
+  readTool(context, "list_local_config_versions", "List Local Config Versions", "Versions of the firewall's own local configuration, which SCM does not manage. Useful when a firewall behaves differently than SCM shows.", { firewall: z4.string().describe("Firewall hostname or serial number") }, async ({ firewall }) => {
+    const { query } = await locations.resolve(firewall);
+    if (!query.device)
+      throw new Error(`"${firewall}" is a folder, not a firewall.`);
+    return client.get("/operations/v1/local-config/versions", query);
+  });
+}
+
+// dist/tools/posture.js
+import { z as z5 } from "zod";
+var CLEANUP = "/posture/config-cleanup/v1/zerohit-rules";
+var OPTIMIZER = "/posture/policy-optimizer/v1/security-rules";
+var CLEANUP_MANAGER = "SCM";
+var OPTIMIZER_MANAGER = "cloud_managed";
+var PAGE_SIZE2 = 200;
+var optionalLocation = location.optional().describe("Folder or firewall (its folder is used). Only rules defined directly in that folder are listed; omit for all folders.");
+var listing = { filter: paging.filter, names_only: paging.names_only, limit: paging.limit, offset: paging.offset };
+function registerPostureTools(context) {
+  const { client, locations } = context;
+  const folderOf = async (input) => input === void 0 ? void 0 : (await locations.resolve(input)).folder;
+  readTool(context, "get_zero_hit_rules", "Get Zero-Hit Rules", "Security rules without any traffic hits (Config Cleanup), longest unused first. Hits are counted since created_time, which is the import date for rules migrated to SCM, so a low days_with_zero_hits proves little. Never propose removing a rule on this alone.", {
+    location: optionalLocation,
+    min_days: z5.number().int().min(0).default(0).describe("Only rules with no hits for at least this many days"),
+    ...listing
+  }, async ({ location: input, min_days, ...options }) => {
+    const query = { manager_hostname: CLEANUP_MANAGER, location: await folderOf(input) };
+    const rules = [];
+    let analyzed;
+    for (; ; ) {
+      const { result } = await client.get(CLEANUP, { ...query, limit: PAGE_SIZE2, offset: rules.length });
+      if (result.status !== "success")
+        throw new Error(`Config Cleanup analysis is not ready (status: ${result.status}). Try again later.`);
+      analyzed = result.lastAnalysisTime;
+      rules.push(...result.data ?? []);
+      if (!result.data?.length || rules.length >= result.total)
+        break;
+    }
+    const days = (rule) => Number(rule.days_with_zero_hits ?? 0);
+    const shown = rules.filter((rule) => days(rule) >= min_days).sort((a, b) => days(b) - days(a)).map(({ location: folder2, ...rule }) => ({ ...rule, folder: folder2 }));
+    return { last_analysis: analyzed, ...page(shown, { ...options, own_only: false }) };
+  });
+  readTool(context, "list_optimizable_rules", "List Optimizable Rules", "Overly broad security rules analysed by Policy Optimizer, with traffic and session counts, busiest first. This list can't tell whether a rule has recommendations: check with get_rule_recommendations.", { location: optionalLocation, ...listing }, async ({ location: input, ...options }) => {
+    const rules = await client.list(OPTIMIZER, { manager_hostname: OPTIMIZER_MANAGER, location: await folderOf(input) });
+    const shown = rules.sort((a, b) => Number(b.sessions ?? 0) - Number(a.sessions ?? 0)).map(({ location: folder2, recommendation_count, manager_hostname, platform, ...rule }) => ({ ...rule, folder: folder2 }));
+    if (!options.names_only)
+      return page(shown, { ...options, own_only: false });
+    const { items, ...rest } = page(shown, { ...options, names_only: false, own_only: false });
+    return { ...rest, items: items.map(({ id, name: name2, folder: folder2 }) => ({ id, name: name2, folder: folder2 })) };
+  });
+  readTool(context, "get_rule_recommendations", "Get Rule Recommendations", "Narrower rules that Policy Optimizer proposes in place of one broad rule, based on observed traffic. Traffic outside the analysed period is not covered.", { rule_id: z5.uuid().describe("id from list_optimizable_rules") }, ({ rule_id }) => client.get(`${OPTIMIZER}/${rule_id}`, { manager_hostname: OPTIMIZER_MANAGER }));
+}
+
+// dist/tools/search.js
+import { BlockList, isIP } from "node:net";
+import { z as z6 } from "zod";
+function coversIp(address, ip) {
+  const family = isIP(ip) === 6 ? "ipv6" : "ipv4";
+  const block = new BlockList();
+  try {
+    if (typeof address.ip_netmask === "string") {
+      const [network, prefix] = address.ip_netmask.split("/");
+      if (isIP(network) !== isIP(ip))
+        return false;
+      block.addSubnet(network, prefix === void 0 ? family === "ipv6" ? 128 : 32 : Number(prefix), family);
+    } else if (typeof address.ip_range === "string") {
+      const [start, end] = address.ip_range.split("-");
+      if (isIP(start) !== isIP(ip))
+        return false;
+      block.addRange(start, end, family);
+    } else {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+  return block.check(ip, family);
+}
+function references(value, names2, path = "") {
+  if (typeof value === "string")
+    return names2.has(value) ? [`${path}=${value}`] : [];
+  if (Array.isArray(value))
+    return value.flatMap((item) => references(item, names2, path));
+  if (value === null || typeof value !== "object")
+    return [];
+  return Object.entries(value).flatMap(([key, item]) => references(item, names2, path ? `${path}.${key}` : key));
+}
+function withParentGroups(names2, groups) {
+  const all = new Set(names2);
+  for (let grown = true; grown; ) {
+    grown = false;
+    for (const group of groups) {
+      if (all.has(String(group.name)))
+        continue;
+      if (references({ static: group.static, members: group.members }, all).length) {
+        all.add(String(group.name));
+        grown = true;
+      }
+    }
+  }
+  return all;
+}
+async function rulesUsing(client, scope, names2) {
+  const rulebases = ["security", "nat", "decryption", "pbf"];
+  const perRulebase = await Promise.all(rulebases.map(async (rulebase) => (await fetchRules(client, rulebase, scope)).flatMap((rule) => {
+    const { name: name2, id, folder: folder2, snippet, position, order, ...body } = rule;
+    const via = references(body, names2);
+    return via.length ? [{ rulebase, position, order, rule: name2, folder: folder2 ?? snippet, disabled: rule.disabled ?? false, via }] : [];
+  })));
+  return perRulebase.flat();
+}
+var MAX_RESULTS = 100;
+function registerSearchTools(context) {
+  const { client, locations } = context;
+  readTool(context, "find_object", "Find Object", "Find address, service, tag and EDL objects by name, value or IP (an IP also matches the subnets and ranges containing it), then show the groups and rules that use them. Rules that match through 'any' or a zone alone are not listed.", { query: z6.string().min(2), location }, async ({ query, location: input }) => {
+    const scope = await locations.resolve(input);
+    const types = ["addresses", "address-groups", "services", "service-groups", "tags", "external-dynamic-lists"];
+    const lists = await Promise.all(types.map((type) => client.list(OBJECTS[type], scope.query)));
+    const text = query.toLowerCase();
+    const isAddress = isIP(query) !== 0;
+    const found = types.flatMap((type, index) => lists[index].filter((item) => isAddress && type === "addresses" && coversIp(item, query) || JSON.stringify(item).toLowerCase().includes(text)).map((item) => ({ type, ...item })));
+    const names2 = withParentGroups(new Set(found.map((item) => String(item.name))), [...lists[1], ...lists[3]]);
+    if (isAddress)
+      names2.add(query);
+    const usedBy = await rulesUsing(client, scope.query, names2);
+    return {
+      objects_total: found.length,
+      objects: found.slice(0, MAX_RESULTS),
+      matched_names_including_groups: [...names2].slice(0, MAX_RESULTS),
+      rules_total: usedBy.length,
+      rules: usedBy.slice(0, MAX_RESULTS)
+    };
+  });
+}
+
+// dist/tools/setup.js
+import { z as z7 } from "zod";
+function registerSetupTools(context) {
+  const { client } = context;
+  readTool(context, "list_folders", "List Folders", "Folder hierarchy. Configuration in a parent folder is inherited by everything below it.", {}, async () => (await client.list("/config/setup/v1/folders")).map(({ name: name2, display_name, parent, type }) => ({ name: name2, display_name, parent, type })));
+  readTool(context, "list_devices", "List Firewalls", "Firewalls managed by SCM: folder, IP, connection, PAN-OS version and HA state.", { include_licenses: z7.boolean().default(false).describe("Add licence names and expiry dates") }, async ({ include_licenses }) => (await client.list("/config/setup/v1/devices")).map((device) => ({
+    hostname: device.hostname,
+    serial: device.name,
+    folder: device.folder,
+    model: device.model,
+    ip_address: device.ip_address,
+    connected: device.is_connected,
+    software_version: device.software_version,
+    ha_state: device.ha_state,
+    ha_peer_serial: device.ha_peer_serial,
+    ...include_licenses ? {
+      licenses: (device.installed_licenses ?? device.available_licensess ?? []).map(({ feature, expires, expired }) => ({ feature, expires, expired }))
+    } : {}
+  })));
+  readTool(context, "list_snippets", "List Snippets", "Configuration snippets and the folders they are attached to.", { filter: paging.filter, limit: paging.limit, offset: paging.offset }, async (options) => page(await client.list("/config/setup/v1/snippets"), { own_only: false, names_only: false, ...options }));
+}
+
+// dist/write/plans.js
+import { randomUUID } from "node:crypto";
+var LIFETIME_MS = 30 * 6e4;
+var ANSWER_MS = 10 * 6e4;
+var ROWS = 3;
+var ROW_WIDTH = 72;
+var MAX_PAGES = 12;
+var width = (text) => [...text].reduce((sum, char) => sum + (char.codePointAt(0) >= 4352 ? 2 : 1), 0);
+var SEPARATOR = "  |  ";
+function layout(facts, reserved) {
+  const rows = [];
+  const room = () => ROW_WIDTH - ((rows.length - 1) % ROWS === 0 ? reserved : 0);
+  const fits = (text) => width(rows.at(-1) + text) <= room();
+  for (const [index, fact] of facts.entries()) {
+    if (index > 1 && fits(SEPARATOR + fact)) {
+      rows[rows.length - 1] += SEPARATOR + fact;
+      continue;
+    }
+    rows.push("");
+    for (const word of fact.split(/(?<= )/)) {
+      if (rows.at(-1) && !fits(word.trimEnd()))
+        rows.push("");
+      for (const char of word) {
+        if (!fits(char.trim()))
+          rows.push("");
+        rows[rows.length - 1] += char;
+      }
+    }
+  }
+  return rows.map((row) => row.trimEnd());
+}
+function confirmationPages({ title, changes, impact, warnings }) {
+  const safe = (text) => text.replace(/\s*[\r\n\u2028\u2029]+\s*/g, " \u23CE ").replace(/[\p{Cc}\p{Cf}]/gu, "");
+  const facts = [safe(title), ...warnings.map((line) => `\u26A0\uFE0F ${safe(line)}`), ...impact.map(safe), ...changes.map(safe)];
+  const single = layout(facts, 0);
+  if (single.length <= ROWS)
+    return [single.join("\n")];
+  const rows = layout(facts, "[12/12, Accept = APPLY] ".length);
+  const count = Math.ceil(rows.length / ROWS);
+  if (count > MAX_PAGES)
+    throw new Error("This change is too large to review in a dialog. Nothing was changed; split it into smaller ones.");
+  return Array.from({ length: count }, (_, index) => {
+    const step = index === count - 1 ? "Accept = APPLY" : "Accept = next";
+    return `[${index + 1}/${count}, ${step}] ${rows.slice(index * ROWS, (index + 1) * ROWS).join("\n")}`;
+  });
+}
+var Plans = class {
+  server;
+  writer;
+  plans = /* @__PURE__ */ new Map();
+  asking = false;
+  queue = Promise.resolve();
+  /** Unpushed changes made by this server process, including ones whose outcome is unknown. */
+  changes = [];
+  constructor(server, writer) {
+    this.server = server;
+    this.writer = writer;
+  }
+  unpushed() {
+    return [...this.changes];
+  }
+  markPushing(folders, job) {
+    this.changes = this.changes.map((change) => folders.includes(change.folder) ? { ...change, job } : change);
+  }
+  /** Drops changes whose push reached every firewall. The parent job alone proves nothing: it reports OK even when a firewall failed. */
+  async settlePushes(client) {
+    const pending = new Set(this.changes.flatMap(({ job }) => job ?? []));
+    if (!pending.size)
+      return;
+    const { data } = await client.get("/config/operations/v1/jobs", { limit: 200 });
+    const jobs = data ?? [];
+    const succeeded = (job) => job.status_str === "FIN" && job.result_str === "OK";
+    for (const id of pending) {
+      const parent = jobs.find((job) => String(job.id) === id);
+      const children = jobs.filter((job) => String(job.parent_id) === id);
+      if (parent && succeeded(parent) && children.length && children.every(succeeded)) {
+        this.changes = this.changes.filter((change) => change.job !== id);
+      }
+    }
+  }
+  add(draft) {
+    confirmationPages(draft);
+    const id = randomUUID();
+    this.plans.set(id, { ...draft, expiresAt: Date.now() + LIFETIME_MS });
+    const { title, changes, impact, warnings } = draft;
+    return {
+      plan_id: id,
+      status: "Nothing has been changed yet. Show this plan to the user, then call apply_plan; the user confirms in a separate dialog.",
+      title,
+      changes,
+      impact,
+      warnings
+    };
+  }
+  async apply(id) {
+    if (this.asking)
+      throw new Error("Another change is waiting for the user's answer. Apply plans one after another.");
+    const plan = this.plans.get(id);
+    this.plans.delete(id);
+    if (!plan || Date.now() > plan.expiresAt)
+      throw new Error("Unknown, used or expired plan. Create a new one.");
+    if (!this.server.server.getClientCapabilities()?.elicitation) {
+      throw new Error("This MCP client can't show a confirmation dialog, so changes are blocked. Use Claude Code in an interactive session.");
+    }
+    this.asking = true;
+    try {
+      for (const message of confirmationPages(plan)) {
+        const answer = await this.server.server.elicitInput(
+          // No fields on purpose: a checkbox next to Accept made people accept without ticking it.
+          { message, requestedSchema: { type: "object", properties: {} } },
+          { timeout: ANSWER_MS }
+        );
+        if (answer.action !== "accept") {
+          const what = answer.action === "decline" ? "declined the change" : "closed the dialog without answering";
+          throw new Error(`The user ${what}. Nothing was changed. Don't try again unless the user asks for it.`);
+        }
+      }
+    } finally {
+      this.asking = false;
+    }
+    const execution = this.queue.then(() => this.execute(plan));
+    this.queue = execution.catch(() => void 0);
+    return execution;
+  }
+  async execute(plan) {
+    await plan.verify?.();
+    const change = plan.folder === void 0 ? void 0 : { folder: plan.folder, title: plan.title };
+    if (change)
+      this.changes = [...this.changes, change];
+    try {
+      return { status: "done", title: plan.title, result: await plan.run(this.writer) };
+    } catch (error) {
+      if (change) {
+        const rejected = error instanceof ApiError && error.status < 500;
+        this.changes = this.changes.flatMap((entry) => entry !== change ? [entry] : rejected ? [] : [{ ...change, title: `${change.title} (outcome unknown, it may have been made)` }]);
+      }
+      throw error;
+    }
+  }
+};
+
+// dist/write/tools.js
+import { z as z8 } from "zod";
+
+// dist/api/ip.js
+import { isIP as isIP2 } from "node:net";
+function parseAddress(value) {
+  const match = /^([^/-]+)(?:\/(\d{1,3})|-([^/-]+))?$/.exec(value);
+  if (!match)
+    return void 0;
+  const [, first, prefix, last] = match;
+  const version = isIP2(first);
+  if (version !== 4 && version !== 6)
+    return void 0;
+  if (last !== void 0)
+    return isIP2(last) === version ? { version, first, last } : void 0;
+  if (prefix === void 0)
+    return { version, first };
+  return Number(prefix) <= (version === 4 ? 32 : 128) ? { version, first, prefix: Number(prefix) } : void 0;
+}
+var ipv4Number = (ip) => ip.split(".").reduce((sum, octet) => sum * 256 + Number(octet), 0);
+function isHuge(value) {
+  const address = parseAddress(value);
+  if (!address)
+    return true;
+  const { version, first, prefix, last } = address;
+  if (prefix !== void 0)
+    return prefix < (version === 4 ? 8 : 16);
+  if (last === void 0)
+    return false;
+  if (version === 4)
+    return ipv4Number(last) - ipv4Number(first) >= 2 ** 24;
+  return first.split(":")[0].toLowerCase() !== last.split(":")[0].toLowerCase();
+}
+
+// dist/write/diff.js
+var LABELS = {
+  ip_netmask: "Address",
+  ip_range: "Address",
+  ip_wildcard: "Address",
+  fqdn: "Address",
+  static: "Members",
+  dynamic: "Dynamic filter",
+  description: "Description",
+  tag: "Tags",
+  action: "Action",
+  from: "From zone",
+  source: "Source",
+  negate_source: "Everything except the source",
+  source_user: "Users",
+  to: "To zone",
+  destination: "Destination",
+  negate_destination: "Everything except the destination",
+  application: "Application",
+  service: "Service",
+  category: "URL category",
+  disabled: "Disabled",
+  profile_setting: "Security profile",
+  log_setting: "Log profile",
+  log_start: "Log at session start",
+  log_end: "Log at session end"
+};
+var ORDER = [...new Set(Object.values(LABELS))];
+var HIDDEN = /* @__PURE__ */ new Set(["id", "name", "folder", "position", "policy_type"]);
+function view(item) {
+  const entries = Object.entries(item).filter(([key, value]) => !HIDDEN.has(key) && value !== void 0).map(([key, value]) => {
+    const group = value?.group;
+    return [LABELS[key] ?? key, key === "profile_setting" && Array.isArray(group) ? group : value];
+  });
+  const rank = (label) => ORDER.includes(label) ? ORDER.indexOf(label) : ORDER.length;
+  return new Map(entries.sort(([a], [b]) => rank(a) - rank(b)));
+}
+function show(value) {
+  if (value === void 0)
+    return "none";
+  if (typeof value === "boolean")
+    return value ? "yes" : "no";
+  if (Array.isArray(value))
+    return value.length ? value.map(show).join(", ") : "none";
+  return typeof value === "string" && /^[\w.:/$-]+$/.test(value) ? value : JSON.stringify(value);
+}
+function diff(before, after) {
+  const [old, now] = [view(before), view(after)];
+  return [.../* @__PURE__ */ new Set([...old.keys(), ...now.keys()])].flatMap((label) => {
+    const [from, to] = [old.get(label), now.get(label)];
+    if (JSON.stringify(from) === JSON.stringify(to))
+      return [];
+    if (Array.isArray(from) && Array.isArray(to)) {
+      const added = to.filter((item) => !from.includes(item));
+      const removed = from.filter((item) => !to.includes(item));
+      if (added.length + removed.length && from.length + to.length > 4) {
+        const parts = [added.length ? `add ${show(added)}` : "", removed.length ? `remove ${show(removed)}` : ""];
+        return [`${label}: ${parts.filter(Boolean).join("; ")} (${to.length} after the change)`];
+      }
+    }
+    return [`${label}: ${show(from)} \u2192 ${show(to)}`];
+  });
+}
+var describe = (item) => [...view(item)].map(([label, value]) => `${label}: ${show(value)}`);
+
+// dist/write/tools.js
+var PATHS = {
+  address: OBJECTS.addresses,
+  "address-group": OBJECTS["address-groups"],
+  "security-rule": RULEBASES.security
+};
+var LABELS2 = { address: "address", "address-group": "address group", "security-rule": "security rule" };
+var NOT_LIVE = "Not live until a push";
+var name = z8.string().min(1).max(63);
+var NEW_NAME = /^[A-Za-z0-9_][A-Za-z0-9 _.-]*$/;
+var action = z8.enum(["create", "update", "delete"]);
+var folder = z8.string().describe("Folder where the item is (or will be) defined. Not a firewall.");
+var names = z8.array(z8.string().min(1)).min(1);
+var description = z8.string().max(1023).optional();
+var tags = z8.array(z8.string()).optional();
+var placement = z8.object({ where: z8.enum(["top", "bottom", "before", "after"]), rule: z8.string().optional().describe("Reference rule for before/after") }).refine(({ where, rule }) => (where === "before" || where === "after") === (rule !== void 0), "before/after need `rule`; top/bottom must not have it");
+var isLiteral = (value) => parseAddress(value) !== void 0;
+var defined = (item) => Object.fromEntries(Object.entries(item).filter(([, value]) => value !== void 0));
+function registerWriteTools(context, plans) {
+  const { client, locations } = context;
+  const planTool = (toolName, title, text, shape, handler) => registerTool(context, toolName, title, `[PLAN ONLY] ${text} Changes nothing by itself: returns a plan for apply_plan.`, shape, { readOnlyHint: true, destructiveHint: false, idempotentHint: true }, async (args) => plans.add(await handler(args)));
+  const container = async (input) => {
+    const scope = await locations.resolve(input);
+    if (scope.query.device)
+      throw new Error(`"${input}" is a firewall. Changes are made in a folder, e.g. "${scope.folder}".`);
+    return scope;
+  };
+  const reach = async (target) => {
+    const firewalls = await locations.firewallsUnder(target);
+    return firewalls.length ? `Firewalls: ${firewalls.join(", ")}` : `No firewalls in ${target}`;
+  };
+  const listAll = (resource, query) => resource === "security-rule" ? fetchRules(client, "security", query) : client.list(PATHS[resource], query);
+  const own = async (resource, wanted, target) => {
+    const found = (await listAll(resource, { folder: target })).filter((item2) => item2.name === wanted);
+    const item = found.find((candidate) => candidate.folder === target && !candidate.snippet);
+    if (!item) {
+      const [other] = found;
+      throw new Error(other ? `"${wanted}" is inherited in ${target}; it is defined in ${other.snippet ? `snippet ${other.snippet}` : `folder ${other.folder}`}.` : `"${wanted}" does not exist in ${target}.`);
+    }
+    const position = item.position;
+    return { item: await client.get(`${PATHS[resource]}/${item.id}`), position };
+  };
+  const unchanged = (resource, item) => async () => {
+    const now = await client.get(`${PATHS[resource]}/${item.id}`);
+    if (JSON.stringify(now) !== JSON.stringify(item))
+      throw new Error("The item changed in SCM after the plan was made. Nothing was changed; create a new plan.");
+  };
+  const absent = async (resource, wanted, target) => {
+    const existing = (await listAll(resource, { folder: target })).find((item) => item.name === wanted);
+    if (existing)
+      throw new Error(`"${wanted}" already exists (${existing.snippet ? `snippet ${existing.snippet}` : `folder ${existing.folder}`}).`);
+  };
+  const unknownAddresses = async (values, target) => {
+    const wanted = values.filter((value) => value !== "any" && !isLiteral(value));
+    if (!wanted.length)
+      return [];
+    const lists = await Promise.all(["addresses", "address-groups", "external-dynamic-lists", "regions"].map((type) => client.list(OBJECTS[type], { folder: target })));
+    const known = new Set(lists.flat().map((item) => item.name));
+    return wanted.filter((value) => !known.has(value));
+  };
+  const requireAddresses = async (values, target) => {
+    const unknown = await unknownAddresses(values, target);
+    if (unknown.length)
+      throw new Error(`Not defined in ${target} or its parents: ${unknown.join(", ")}. Create them first or fix the names.`);
+  };
+  const draft = async (resource, verb, wanted, target, fields, options = {}) => {
+    const label = LABELS2[resource];
+    const impact = [await reach(target), NOT_LIVE];
+    if (verb === "create") {
+      if (!NEW_NAME.test(wanted))
+        throw new Error("A new name may contain only letters, digits, spaces and _ . -");
+      await absent(resource, wanted, target);
+      const body2 = { name: wanted, folder: target, ...fields };
+      const title2 = `Create ${label} ${JSON.stringify(wanted)} in ${target}`;
+      const where = options.place && placementText(options.place);
+      return {
+        title: title2,
+        folder: target,
+        changes: [...describe(body2), ...options.position ? [`Section: ${options.position}-rules`] : [], ...where ? [`Place: ${where}`] : []],
+        impact,
+        warnings: await options.warnings?.(body2, target) ?? [],
+        verify: () => absent(resource, wanted, target),
+        run: async (writer) => {
+          const created = await writer.create(resource, body2, options.position);
+          if (options.place && options.position) {
+            try {
+              await writer.moveRule(String(created.id), options.position, options.place);
+            } catch (error) {
+              throw new Error(`The rule was created, but not moved to its place: ${error instanceof Error ? error.message : error}`);
+            }
+          }
+          return created;
+        }
+      };
+    }
+    const { item } = await own(resource, wanted, target);
+    const id = String(item.id);
+    if (verb === "delete") {
+      const groups = await client.list(OBJECTS["address-groups"], { folder: target });
+      if (resource !== "security-rule") {
+        const all = withParentGroups(/* @__PURE__ */ new Set([wanted]), groups);
+        const rules = await rulesUsing(client, { folder: target }, all);
+        const users = [...[...all].filter((entry) => entry !== wanted).map((entry) => `group ${entry}`), ...rules.map((rule) => `${rule.rulebase} rule ${rule.rule}`)];
+        if (users.length)
+          throw new Error(`"${wanted}" is still used by: ${users.slice(0, 20).join(", ")}${users.length > 20 ? ` and ${users.length - 20} more` : ""}.`);
+      }
+      const title2 = `Delete ${label} ${JSON.stringify(wanted)} from ${target}`;
+      const { id: _id2, ...shown } = item;
+      return {
+        title: title2,
+        folder: target,
+        changes: describe(shown).map((line, index) => index === 0 ? `Will be lost: ${line}` : line),
+        impact,
+        warnings: [],
+        verify: unchanged(resource, item),
+        run: (writer) => writer.remove(resource, id)
+      };
+    }
+    const kept = Object.fromEntries(Object.entries(item).filter(([key]) => key !== "id" && !options.replaces?.includes(key)));
+    const body = { ...kept, ...fields };
+    const { id: _id, ...before } = item;
+    const changes = diff(before, body);
+    if (!changes.length)
+      throw new Error("This update would change nothing.");
+    const title = `Update ${label} ${JSON.stringify(wanted)} in ${target}`;
+    return {
+      title,
+      folder: target,
+      changes,
+      impact,
+      warnings: await options.warnings?.(body, target) ?? [],
+      verify: unchanged(resource, item),
+      run: async (writer) => {
+        await writer.update(resource, id, body);
+        return client.get(`${PATHS[resource]}/${id}`).catch(() => "Changed, but the new state could not be read back.");
+      }
+    };
+  };
+  planTool("plan_address", "Plan Address Change", "Creates, updates or deletes an address object. Give exactly one of ip_netmask, ip_range, fqdn when creating.", { action, name, folder, ip_netmask: z8.string().optional(), ip_range: z8.string().optional(), fqdn: z8.string().optional(), description, tag: tags }, async ({ action: verb, name: wanted, folder: input, description: text, tag, ...values }) => {
+    const target = (await container(input)).folder;
+    const value = defined(values);
+    const count = Object.keys(value).length;
+    if (count > 1 || verb === "create" && count === 0)
+      throw new Error("Give exactly one of ip_netmask, ip_range, fqdn.");
+    for (const entry of [value.ip_netmask, value.ip_range]) {
+      if (entry !== void 0 && !isLiteral(String(entry)))
+        throw new Error(`"${entry}" is not a valid IP address, subnet (as /prefix) or range.`);
+    }
+    return draft("address", verb, wanted, target, defined({ ...value, description: text, tag }), {
+      // A new value may be of a different type, so the old one has to go.
+      replaces: count ? ["ip_netmask", "ip_range", "ip_wildcard", "fqdn"] : []
+    });
+  });
+  planTool("plan_address_group", "Plan Address Group Change", "Creates, updates or deletes a static address group. To edit members use add_members/remove_members; `members` replaces the whole list.", {
+    action,
+    name,
+    folder,
+    members: names.optional(),
+    add_members: names.optional(),
+    remove_members: names.optional(),
+    description,
+    tag: tags
+  }, async ({ action: verb, name: wanted, folder: input, members, add_members, remove_members, description: text, tag }) => {
+    const target = (await container(input)).folder;
+    let list = members;
+    if (add_members || remove_members) {
+      if (verb !== "update" || members)
+        throw new Error("add_members/remove_members work only with action=update and without members.");
+      const current = (await own("address-group", wanted, target)).item.static;
+      if (!Array.isArray(current))
+        throw new Error(`"${wanted}" is a dynamic group; its members come from tags.`);
+      const missing = (remove_members ?? []).filter((member) => !current.includes(member));
+      if (missing.length)
+        throw new Error(`Not members of "${wanted}": ${missing.join(", ")}.`);
+      list = [.../* @__PURE__ */ new Set([...current, ...add_members ?? []])].filter((member) => !remove_members?.includes(member));
+      if (!list.length)
+        throw new Error("A group can't be left empty.");
+    }
+    if (verb === "create" && !list)
+      throw new Error("A new group needs members.");
+    if (list?.includes("any"))
+      throw new Error(`"any" can't be a group member.`);
+    if (verb !== "delete")
+      await requireAddresses(add_members ?? members ?? [], target);
+    return draft("address-group", verb, wanted, target, defined({ static: list, description: text, tag }), { replaces: list ? ["dynamic"] : [] });
+  });
+  const openAddresses = async (values, target) => {
+    const list = Array.isArray(values) ? values.map(String) : [];
+    if (list.some((value) => value === "any" || isLiteral(value) && isHuge(value)))
+      return true;
+    if (list.every(isLiteral))
+      return false;
+    const [addresses, groups] = await Promise.all(["addresses", "address-groups"].map((type) => client.list(OBJECTS[type], { folder: target })));
+    const huge = addresses.filter((item) => [item.ip_netmask, item.ip_range, item.ip_wildcard].some((value) => typeof value === "string" && isHuge(value)));
+    const open = withParentGroups(new Set(huge.map((item) => String(item.name))), groups);
+    return list.some((value) => open.has(value));
+  };
+  const ruleWarnings = async (rule, target) => {
+    const has = (key) => Array.isArray(rule[key]) && rule[key].includes("any");
+    const [source, destination] = await Promise.all([openAddresses(rule.source, target), openAddresses(rule.destination, target)]);
+    const open = [
+      ...source || rule.negate_source === true ? ["source"] : [],
+      ...destination || rule.negate_destination === true ? ["destination"] : [],
+      ...["application", "service"].filter(has)
+    ];
+    const allow = rule.action === "allow" && rule.disabled !== true;
+    const wide = open.length >= 3 || open.includes("source") && open.includes("destination");
+    return [
+      ...allow && wide ? [`Very broad: any (or almost) in ${open.join(", ")}`] : [],
+      ...allow && !rule.profile_setting ? ["Allowed traffic is not inspected (no security profile)"] : [],
+      ...rule.log_setting ? [] : ["No logs are sent (no log profile)"]
+    ];
+  };
+  planTool("plan_security_rule", "Plan Security Rule Change", "Creates, updates or deletes a security rule. Lists replace the current value. A new rule needs from, to, source, destination, application, service and rule_action; it goes to the bottom of its section unless `place` says otherwise. Without log_setting a new rule sends no logs, so use the profile of its neighbours.", {
+    action,
+    name,
+    folder,
+    from: names.optional(),
+    to: names.optional(),
+    source: names.optional(),
+    destination: names.optional(),
+    source_user: names.optional(),
+    application: names.optional(),
+    service: names.optional(),
+    category: names.optional(),
+    rule_action: z8.enum(["allow", "deny", "drop", "reset-client", "reset-server", "reset-both"]).optional(),
+    disabled: z8.boolean().optional(),
+    log_setting: z8.string().optional().describe("Log forwarding profile"),
+    profile_group: z8.string().optional().describe("Security profile group"),
+    description,
+    tag: tags,
+    position: z8.enum(["pre", "post"]).default("pre").describe("Section for a new rule"),
+    place: placement.optional().describe("Where to put a new rule")
+  }, async ({ action: verb, name: wanted, folder: input, rule_action, profile_group, position, place, description: text, ...rest }) => {
+    const target = (await container(input)).folder;
+    const fields = defined({
+      ...rest,
+      description: text,
+      action: rule_action,
+      profile_setting: profile_group === void 0 ? void 0 : { group: [profile_group] }
+    });
+    if (verb !== "create" && place)
+      throw new Error("Use plan_rule_move to move an existing rule.");
+    if (verb !== "delete") {
+      await requireAddresses([...rest.source ?? [], ...rest.destination ?? []], target);
+      const zones = [...rest.from ?? [], ...rest.to ?? []].filter((zone) => zone !== "any");
+      if (zones.length) {
+        const known = new Set((await client.list(NETWORK.zones, { folder: target })).map((zone) => zone.name));
+        const unknown = zones.filter((zone) => !known.has(zone));
+        if (unknown.length)
+          throw new Error(`Unknown zones in ${target}: ${unknown.join(", ")}.`);
+      }
+    }
+    if (verb !== "create")
+      return draft("security-rule", verb, wanted, target, fields, { warnings: ruleWarnings });
+    const missing = ["from", "to", "source", "destination", "application", "service", "action"].filter((key) => fields[key] === void 0);
+    if (missing.length)
+      throw new Error(`A new rule needs: ${missing.map((key) => key === "action" ? "rule_action" : key).join(", ")}.`);
+    return draft("security-rule", verb, wanted, target, { source_user: ["any"], category: ["any"], log_end: true, ...fields }, {
+      warnings: ruleWarnings,
+      position,
+      place: place && await resolvePlacement(place, target, position)
+    });
+  });
+  const placementNames = /* @__PURE__ */ new Map();
+  const placementText = ({ destination, destination_rule }) => ({ top: "top of the section", bottom: "bottom of the section", before: "before rule", after: "after rule" })[destination] + (destination_rule ? ` ${JSON.stringify(placementNames.get(destination_rule))}` : "");
+  const resolvePlacement = async ({ where, rule }, target, position) => {
+    if (rule === void 0)
+      return { destination: where };
+    const reference = await own("security-rule", rule, target);
+    if (reference.position !== position)
+      throw new Error(`"${rule}" is in the ${reference.position} section, not ${position}.`);
+    placementNames.set(String(reference.item.id), rule);
+    return { destination: where, destination_rule: String(reference.item.id) };
+  };
+  planTool("plan_rule_move", "Plan Rule Move", "Moves a security rule within its section (pre or post) of the folder. The first matching rule wins, so check with get_rules what the move overtakes.", { name: z8.string().min(1), folder, place: placement }, async ({ name: wanted, folder: input, place }) => {
+    const target = (await container(input)).folder;
+    if (place.rule === wanted)
+      throw new Error("A rule can't be moved relative to itself.");
+    const { item, position } = await own("security-rule", wanted, target);
+    const resolved = await resolvePlacement(place, target, position ?? "pre");
+    const order = async () => (await fetchRules(client, "security", { folder: target })).filter((rule) => rule.folder === target).map((rule) => rule.id);
+    const before = await order();
+    const title = `Move security rule ${JSON.stringify(wanted)} in ${target}`;
+    return {
+      title,
+      folder: target,
+      changes: [`New place: ${placementText(resolved)} (${position}-rules)`],
+      impact: [await reach(target), NOT_LIVE],
+      warnings: ["The first matching rule wins"],
+      verify: async () => {
+        await unchanged("security-rule", item)();
+        if (JSON.stringify(await order()) !== JSON.stringify(before))
+          throw new Error("Rule order changed after the plan was made. Nothing was changed; create a new plan.");
+      },
+      run: (writer) => writer.moveRule(String(item.id), position ?? "pre", resolved)
+    };
+  });
+  planTool("plan_push", "Plan Push", "Pushes the candidate configuration to the firewalls. This is what changes live traffic. Covers only changes made by this service account, including unpushed ones from earlier sessions; changes made by people stay pending.", { folders: z8.array(z8.string()).min(1).max(10), description: z8.string().min(5).max(255).describe("Why, with the ticket number if there is one. Saved in the version history.") }, async ({ folders, description: text }) => {
+    const targets = [...new Set(await Promise.all(folders.map(async (input) => (await container(input)).folder)))];
+    const versions = async () => JSON.stringify(await client.list("/config/operations/v1/config-versions/running"));
+    const before = await versions();
+    await plans.settlePushes(client);
+    const unpushed = plans.unpushed();
+    const covered = new Set((await Promise.all(targets.map((target) => locations.subtree(target)))).flatMap((tree) => [...tree]));
+    const above = await Promise.all(unpushed.map(async ({ folder: changed }) => {
+      const tree = await locations.subtree(changed);
+      return !covered.has(changed) && targets.some((target) => tree.has(target));
+    }));
+    const label = ({ title, job }) => job ? `${title} (push job ${job} started earlier, success not confirmed)` : title;
+    const included = unpushed.filter((change) => covered.has(change.folder)).map(label);
+    const others = unpushed.flatMap((change, index) => covered.has(change.folder) ? [] : [`${above[index] ? "in a parent folder, may be pushed too" : "not in the chosen folders"}: ${label(change)}`]);
+    return {
+      title: `PUSH to firewalls in ${targets.join(", ")}`,
+      changes: included.length ? included : ["No changes from this session"],
+      impact: await Promise.all(targets.map(reach)),
+      warnings: ["CHANGES LIVE TRAFFIC", "Includes earlier unpushed changes of this service account", `Push description: ${JSON.stringify(text)}`, ...others],
+      verify: async () => {
+        if (JSON.stringify(plans.unpushed()) !== JSON.stringify(unpushed)) {
+          throw new Error("Other changes were made after this push was planned, so the user hasn't seen them. Nothing was pushed; create a new plan.");
+        }
+        if (await versions() !== before)
+          throw new Error("Someone pushed a configuration after the plan was made. Nothing was pushed; create a new plan.");
+      },
+      run: async (writer) => {
+        const result = await writer.push(targets, text);
+        plans.markPushing([...covered], String(result.job_id ?? "unknown"));
+        return { ...result, next: "Follow get_job and its child jobs in list_jobs: a push to a firewall can fail while the parent job reports OK. Then compare get_running_versions." };
+      }
+    };
+  });
+  registerTool(context, "apply_plan", "Apply Plan", "[MODIFIES CONFIG] Carries out one plan. The server shows the user the exact change and does nothing without their confirmation. Everything except a push stays in the candidate configuration and does not affect traffic.", { plan_id: z8.uuid() }, { readOnlyHint: false, destructiveHint: true, idempotentHint: false }, ({ plan_id }) => plans.apply(plan_id));
+}
+
+// dist/write/writer.js
+var WRITABLE = {
+  address: "/config/objects/v1/addresses",
+  "address-group": "/config/objects/v1/address-groups",
+  "security-rule": "/config/security/v1/security-rules"
+};
+var UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+function itemPath(resource, id) {
+  if (!UUID.test(id))
+    throw new Error(`Refused invalid ${resource} id: ${id}`);
+  return `${WRITABLE[resource]}/${id}`;
+}
+var ScmWriter = class {
+  transport;
+  constructor(transport) {
+    this.transport = transport;
+  }
+  send(method, path, body, query = {}) {
+    const payload = body === void 0 ? void 0 : JSON.stringify(body);
+    if (payload?.includes('"***"'))
+      throw new Error("Refused to write a masked secret back to SCM.");
+    return this.transport.send(method, path, { query, body: payload, mutates: true });
+  }
+  async create(resource, body, position) {
+    return await this.send("POST", WRITABLE[resource], body, { position });
+  }
+  async update(resource, id, body) {
+    await this.send("PUT", itemPath(resource, id), body);
+  }
+  async remove(resource, id) {
+    await this.send("DELETE", itemPath(resource, id));
+  }
+  async moveRule(id, rulebase, placement2) {
+    await this.send("POST", `${itemPath("security-rule", id)}:move`, { ...placement2, rulebase });
+  }
+  /** Pushes only changes made by this service account; without `admin` SCM would push everyone's. */
+  async push(folders, description2) {
+    const admin = [await this.transport.account()];
+    return await this.send("POST", "/config/operations/v1/config-versions/candidate:push", { folders, description: description2, admin });
+  }
+};
+
+// dist/server.js
+var VERSION = "2.2.0";
+function fromEnvironment() {
+  const transport = new Transport();
+  return {
+    client: new ScmClient(transport),
+    region: loadRegion(),
+    writer: writeEnabled() ? new ScmWriter(transport) : void 0
+  };
+}
+function createServer({ client, region, writer } = fromEnvironment()) {
+  const server = new McpServer({ name: "palo-scm", version: VERSION });
+  const context = { server, client, locations: new Locations(client), region };
+  registerSetupTools(context);
+  registerConfigTools(context);
+  registerSearchTools(context);
+  registerLoggingTools(context);
+  registerOperationsTools(context);
+  registerIncidentTools(context);
+  registerPostureTools(context);
+  if (writer)
+    registerWriteTools(context, new Plans(server, writer));
+  return server;
+}
+
+// dist/index.js
+createServer().connect(new StdioServerTransport()).catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
