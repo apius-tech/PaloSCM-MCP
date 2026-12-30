@@ -2,6 +2,7 @@
   "name": "apius-palo-scm",
   "owner": { "name": "Apius Technologies SA" },
   "plugins": [
-    { "name": "palo-scm", "source": "./", "description": "Strata Cloud Manager in Claude Code; you approve every change" }
-  ]
+    { "name": "apius-palo-scm", "source": "./", "description": "Strata Cloud Manager in Claude Code; you approve every change" }
+  ],
+  "renames": { "palo-scm": "apius-palo-scm" }
 }

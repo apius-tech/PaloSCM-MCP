@@ -2140,7 +2140,7 @@ var ScmWriter = class {
 };
 
 // dist/server.js
-var VERSION = "3.1.2";
+var VERSION = "4.0.0";
 function fromEnvironment() {
   const transport = new Transport();
   return {
@@ -2150,7 +2150,7 @@ function fromEnvironment() {
   };
 }
 function createServer({ client, region, writer } = fromEnvironment()) {
-  const server = new McpServer({ name: "palo-scm", version: VERSION });
+  const server = new McpServer({ name: "apius-scm", version: VERSION });
   const context = { server, client, locations: new Locations(client), pending: new PendingChanges(client, region), region };
   registerSetupTools(context);
   registerConfigTools(context);
