@@ -340,17 +340,17 @@ describe("NAT rules", () => {
     return session;
   };
 
-  it("creates a rule in its place and says plainly what it does", async () => {
+  it("creates a rule and says plainly what it does", async () => {
     const { planAndApply, prompts, writes } = await start(YES);
-    await planAndApply("plan_nat_rule", { ...publish, place: { where: "before", rule: "out" } });
+    await planAndApply("plan_nat_rule", publish);
     const { destination_translation, to, action: _action, ...same } = publish;
     expect(writes[0]).toEqual({
       method: "POST", path: NAT, query: "?position=pre",
       body: { ...same, to: [to], service: "any", nat_type: "ipv4", destination_translation: { translated_address: "web", translated_port: 8443 } },
     }); // prettier-ignore
-    expect(writes[1]).toMatchObject({ path: `${NAT}/${uuid(99)}:move`, body: { destination: "before", destination_rule: uuid(20), rulebase: "pre" } });
+    expect(writes).toHaveLength(1);
     expect(prompts.join(" ")).toContain("New destination: web, port 8443");
-    expect(prompts.join(" ")).not.toContain("Goes last");
+    expect(prompts.join(" ")).toContain("Goes last");
   });
 
   it("replaces one translation and keeps the rest of the rule", async () => {
@@ -398,12 +398,11 @@ describe("NAT rules", () => {
     expect(warnings).toEqual([expect.stringContaining("every address"), expect.stringContaining("Goes last")]);
   });
 
-  it("moves and deletes a NAT rule, not a security rule of the same name", async () => {
+  it("deletes a NAT rule, not a security rule of the same name", async () => {
     const { planAndApply, writes, db } = await start(YES);
     db[NAT].push({ ...old, id: uuid(21), name: "r1" });
-    await planAndApply("plan_rule_move", { name: "r1", folder, rulebase: "nat", place: { where: "top" } });
     await planAndApply("plan_nat_rule", { action: "delete", name: "r1", folder });
-    expect(writes.map(({ method, path }) => `${method} ${path}`)).toEqual([`POST ${NAT}/${uuid(21)}:move`, `DELETE ${NAT}/${uuid(21)}`]);
+    expect(writes.map(({ method, path }) => `${method} ${path}`)).toEqual([`DELETE ${NAT}/${uuid(21)}`]);
   });
 
   it("shows unusual translations in full", () => {

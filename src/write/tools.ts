@@ -9,7 +9,7 @@ import { rulesUsing, withParentGroups } from "../tools/search.js";
 import { registerTool, type Context } from "../tools/shared.js";
 import { describe, diff } from "./diff.js";
 import type { Change, Draft, Plans } from "./plans.js";
-import type { Placement, Resource, RuleResource } from "./writer.js";
+import type { Placement, Resource } from "./writer.js";
 
 const PATHS: Record<Resource, string> = {
   address: OBJECTS.addresses,
@@ -29,8 +29,8 @@ const LABELS: Record<Resource, string> = {
   "security-rule": "security rule",
   "nat-rule": "NAT rule",
 };
-const isRule = (resource: Resource): resource is RuleResource => resource.endsWith("-rule");
-const rulebaseOf = (resource: RuleResource) => (resource === "nat-rule" ? "nat" : "security");
+const RULEBASE: Partial<Record<Resource, "security" | "nat">> = { "security-rule": "security", "nat-rule": "nat" };
+const isRule = (resource: Resource) => resource in RULEBASE;
 /** Object types that can carry a tag, with the word shown to the user. */
 const TAGGED = { addresses: "address", "address-groups": "address group", services: "service", "service-groups": "service group", "dynamic-user-groups": "dynamic user group" } as const;
 // Tag colours the API accepts.
@@ -126,8 +126,10 @@ export function registerWriteTools(context: Context, plans: Plans): void {
     const firewalls = await locations.firewallsUnder(target);
     return firewalls.length ? `Firewalls: ${firewalls.join(", ")}` : `No firewalls in ${target}`;
   };
-  const listAll = (resource: Resource, query: Item) =>
-    isRule(resource) ? fetchRules(client, rulebaseOf(resource), query as never) : client.list(PATHS[resource], query as never);
+  const listAll = (resource: Resource, query: Item) => {
+    const rulebase = RULEBASE[resource];
+    return rulebase ? fetchRules(client, rulebase, query as never) : client.list(PATHS[resource], query as never);
+  };
 
   /** The item defined in this very folder; inherited ones have to be changed where they live. */
   const own = async (resource: Resource, wanted: string, target: string): Promise<{ item: Item; position?: string }> => {
@@ -240,9 +242,9 @@ export function registerWriteTools(context: Context, plans: Plans): void {
         verify: () => absent(resource, wanted, target),
         run: async (writer) => {
           const created = await writer.create(resource, body, options.position);
-          if (options.place && options.position && isRule(resource)) {
+          if (options.place && options.position) {
             try {
-              await writer.moveRule(resource, String(created.id), options.position, options.place);
+              await writer.moveRule(String(created.id), options.position, options.place);
             } catch (error) {
               throw new Error(`The rule was created, but not moved to its place: ${error instanceof Error ? error.message : error}`);
             }
@@ -550,7 +552,7 @@ export function registerWriteTools(context: Context, plans: Plans): void {
       return draft("security-rule", verb, wanted, target, { source_user: ["any"], category: ["any"], log_end: true, ...fields }, {
         warnings: ruleWarnings,
         position,
-        place: place && (await resolvePlacement("security-rule", place, target, position)),
+        place: place && (await resolvePlacement(place, target, position)),
       });
     },
   );
@@ -558,7 +560,7 @@ export function registerWriteTools(context: Context, plans: Plans): void {
   planTool(
     "plan_nat_rule",
     "Plan NAT Rule Change",
-    "Creates, updates or deletes a NAT rule. Zones and addresses are those of the original packet. A new rule needs from, to, source and destination; it goes to the bottom of its section, behind broader rules, unless `place` says otherwise. NAT alone allows no traffic: that takes a security rule.",
+    "Creates, updates or deletes a NAT rule. Zones and addresses are those of the original packet. A new rule needs from, to, source and destination; it goes to the bottom of its section, behind broader rules, and only a person can move it, in the SCM panel. NAT alone allows no traffic: that takes a security rule.",
     {
       action,
       name,
@@ -587,11 +589,9 @@ export function registerWriteTools(context: Context, plans: Plans): void {
       description,
       tag: tags,
       position: z.enum(["pre", "post"]).default("pre").describe("Section for a new rule"),
-      place: placement.optional().describe("Where to put a new rule"),
     },
-    async ({ action: verb, name: wanted, folder: input, to, source_translation, destination_translation, position, place, description: text, ...rest }) => {
+    async ({ action: verb, name: wanted, folder: input, to, source_translation, destination_translation, position, description: text, ...rest }) => {
       const target = (await container(input)).folder;
-      if (verb !== "create" && place) throw new Error("Use plan_rule_move to move an existing rule.");
       const fields = defined({
         ...rest,
         to: to === undefined ? undefined : [to],
@@ -620,7 +620,7 @@ export function registerWriteTools(context: Context, plans: Plans): void {
           ...(!rule.source_translation && !redirects ? ["No translation: matching traffic is excluded from NAT"] : []),
           ...(isStatic?.bi_directional === "yes" ? ["Also translates incoming traffic, from any zone"] : []),
           ...(redirects && (await openAddresses(rule.destination, target)).open ? ["Redirects traffic to (almost) every address"] : []),
-          ...(verb === "create" && !place ? ["Goes last: a broader rule above it may take its traffic"] : []),
+          ...(verb === "create" ? ["Goes last: a broader rule above may take its traffic. Move it in SCM"] : []),
         ];
       };
       // Whichever translation is given, or "none", takes the place of the old one of any type.
@@ -635,7 +635,6 @@ export function registerWriteTools(context: Context, plans: Plans): void {
       return draft("nat-rule", verb, wanted, target, { service: "any", nat_type: "ipv4", ...fields }, {
         warnings,
         position,
-        place: place && (await resolvePlacement("nat-rule", place, target, position)),
       });
     },
   );
@@ -644,9 +643,9 @@ export function registerWriteTools(context: Context, plans: Plans): void {
   const placementText = ({ destination, destination_rule }: Placement) =>
     ({ top: "top of the section", bottom: "bottom of the section", before: "before rule", after: "after rule" })[destination] +
     (destination_rule ? ` ${JSON.stringify(placementNames.get(destination_rule))}` : "");
-  const resolvePlacement = async (resource: RuleResource, { where, rule }: z.infer<typeof placement>, target: string, position: string): Promise<Placement> => {
+  const resolvePlacement = async ({ where, rule }: z.infer<typeof placement>, target: string, position: string): Promise<Placement> => {
     if (rule === undefined) return { destination: where };
-    const reference = await own(resource, rule, target);
+    const reference = await own("security-rule", rule, target);
     if (reference.position !== position) throw new Error(`"${rule}" is in the ${reference.position} section, not ${position}.`);
     placementNames.set(String(reference.item.id), rule);
     return { destination: where, destination_rule: String(reference.item.id) };
@@ -655,17 +654,16 @@ export function registerWriteTools(context: Context, plans: Plans): void {
   planTool(
     "plan_rule_move",
     "Plan Rule Move",
-    "Moves a security or NAT rule within its section (pre or post) of the folder. The first matching rule wins, so check with get_rules what the move overtakes.",
-    { name: z.string().min(1), folder, rulebase: z.enum(["security", "nat"]).default("security"), place: placement },
-    async ({ name: wanted, folder: input, rulebase, place }) => {
-      const resource = `${rulebase}-rule` as const;
+    "Moves a security rule within its section (pre or post) of the folder. The first matching rule wins, so check with get_rules what the move overtakes.",
+    { name: z.string().min(1), folder, place: placement },
+    async ({ name: wanted, folder: input, place }) => {
       const target = (await container(input)).folder;
       if (place.rule === wanted) throw new Error("A rule can't be moved relative to itself.");
-      const { item, position } = await own(resource, wanted, target);
-      const resolved = await resolvePlacement(resource, place, target, position ?? "pre");
-      const order = async () => (await fetchRules(client, rulebase, { folder: target })).filter((rule) => rule.folder === target).map((rule) => rule.id);
+      const { item, position } = await own("security-rule", wanted, target);
+      const resolved = await resolvePlacement(place, target, position ?? "pre");
+      const order = async () => (await fetchRules(client, "security", { folder: target })).filter((rule) => rule.folder === target).map((rule) => rule.id);
       const before = await order();
-      const title = `Move ${LABELS[resource]} ${JSON.stringify(wanted)} in ${target}`;
+      const title = `Move security rule ${JSON.stringify(wanted)} in ${target}`;
       return {
         title,
         folder: target,
@@ -673,10 +671,10 @@ export function registerWriteTools(context: Context, plans: Plans): void {
         impact: [await reach(target), NOT_LIVE],
         warnings: ["The first matching rule wins"],
         verify: async () => {
-          await unchanged(resource, item)();
+          await unchanged("security-rule", item)();
           if (JSON.stringify(await order()) !== JSON.stringify(before)) throw new Error("Rule order changed after the plan was made. Nothing was changed; create a new plan.");
         },
-        run: (writer) => writer.moveRule(resource, String(item.id), position ?? "pre", resolved),
+        run: (writer) => writer.moveRule(String(item.id), position ?? "pre", resolved),
       };
     },
   );

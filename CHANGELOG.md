@@ -2,7 +2,7 @@
 
 ## 3.1.0
 
-New write tool `plan_nat_rule` for source and destination NAT. `plan_rule_move` moves NAT rules too (`rulebase: nat`).
+New write tool `plan_nat_rule` for source and destination NAT. SCM's API can't move NAT rules: a new one goes to the bottom of its section, and you move it in the SCM panel.
 
 New read tool `get_live_state`: the current routing table, or the route to one address, and the state of interfaces, read from the firewall. SCM refuses it to View Only accounts.
 
