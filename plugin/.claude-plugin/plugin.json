@@ -1,7 +1,7 @@
 {
   "name": "palo-scm",
   "displayName": "Palo SCM MCP",
-  "description": "Inspect and manage Palo Alto Networks firewalls in Strata Cloud Manager from Claude: rules, objects, network, incidents, unused and overly broad rules. Read-only by default; every change needs your approval.",
+  "description": "Inspect and manage Palo Alto Networks firewalls in Strata Cloud Manager from Claude: rules, objects, network, incidents, unused and overly broad rules. The service account's role decides what is possible; you approve every change.",
   "author": {
     "name": "Apius Technologies SA",
     "url": "https://github.com/apius-tech"
@@ -33,7 +33,7 @@
       "type": "string",
       "title": "Client ID",
       "default": "",
-      "description": "Service account, name@TSG.iam.panserviceaccount.com. For reading, give it the View Only Administrator role."
+      "description": "Service account, name@TSG.iam.panserviceaccount.com. Its roles decide what Claude can do: with View Only Administrator as the only role, it can only read."
     },
     "client_secret": {
       "type": "string",
@@ -47,12 +47,6 @@
       "title": "1Password reference",
       "default": "",
       "description": "Instead of the secret: op://vault/item/field, read with the op CLI on first use."
-    },
-    "allow_write": {
-      "type": "boolean",
-      "title": "Allow changes",
-      "default": false,
-      "description": "Adds the plan_* and apply_plan tools. Needs a service account that may write. You approve every change in a separate dialog."
     }
   }
 }

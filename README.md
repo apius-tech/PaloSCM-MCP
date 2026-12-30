@@ -4,15 +4,15 @@
 
 **Inspect and manage Palo Alto Networks firewalls in Strata Cloud Manager (SCM) from an AI assistant.** An [MCP](https://modelcontextprotocol.io) server for Claude Code and other MCP clients that talks directly to the SCM REST API. For firewalls and Panorama managed through the PAN-OS API, see [Palo-MCP](https://github.com/apius-tech/Palo-MCP).
 
-> **Warning:** this server gives an AI model access to your firewall configuration. Models make mistakes. Use a View Only service account unless you need changes, and read every change before you approve it.
+> **Warning:** this server gives an AI model access to your firewall configuration. Models make mistakes. Give the service account only the role it needs, and read every change before you approve it.
 
-- **Read-only by default.** Write tools don't exist until you turn them on.
+- **You decide what it can do** with the roles of the service account. With *View Only Administrator* as its only role, it can only read.
 - **You approve every change** in a dialog opened by the server itself. The model can't answer it.
 - **No SDK, no telemetry, nothing written to disk.** Secrets in responses are masked.
 
 ## Quick start
 
-You need Node.js 22.19 or later and an SCM service account: in SCM open **Common Services → Identity & Access → Add → Service Account**, give it the *View Only Administrator* role, and keep its client ID and secret.
+You need Node.js 22.19 or later and an SCM service account: in SCM open **Common Services → Identity & Access → Add → Service Account**, give it a role (*View Only Administrator* for reading only), and keep its client ID and secret.
 
 ### Claude Code
 
@@ -51,7 +51,6 @@ Then run `/plugin configure palo-scm@apius-palo-scm` in Claude Code.
 | `SCM_SECRET_OP_REF` | 1Password reference `op://vault/item/field`, read with the `op` CLI |
 | *(macOS keychain)* | used when both are empty: `security add-generic-password -s PaloSCM-MCP -a "<client id>" -w` |
 | `SCM_REGION` | data region, needed for incidents. SCM returns an empty list for a wrong region |
-| `SCM_ALLOW_WRITE` | `true` adds the write tools; anything else keeps the server read-only |
 
 ## Try asking
 
@@ -83,7 +82,7 @@ Then run `/plugin configure palo-scm@apius-palo-scm` in Claude Code.
 
 ## Making changes
 
-With `SCM_ALLOW_WRITE=true` and a service account that may write:
+With a service account whose role allows changes. SCM refuses them for any other account.
 
 | Tool | Does |
 |---|---|
@@ -94,7 +93,7 @@ With `SCM_ALLOW_WRITE=true` and a service account that may write:
 - **Approval comes from a person.** The server asks through [MCP elicitation](https://modelcontextprotocol.io/specification/2025-06-18/client/elicitation) and shows the exact change, the firewalls it reaches and warnings, for example about very broad rules. A client without elicitation can't change anything. An automation that you set up to answer such dialogs bypasses this protection.
 - **What you approve is what runs.** A plan works once, expires after 30 minutes, and is refused if the item changed in the meantime.
 - **Small scope.** Only addresses, static address groups, services, service groups, tags and security rules can be changed. Changes stay in the candidate until a separately approved push.
-- **Separate account.** Register the server a second time for writing and keep the everyday one on View Only. The account's role is the final safeguard.
+- **The role is the final safeguard.** The server has no switch of its own for read-only use; to rule out changes, use an account whose only role is *View Only Administrator*. Roles add up.
 
 ## Privacy
 

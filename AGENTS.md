@@ -1,6 +1,6 @@
 # AGENTS.md
 
-MCP server for Strata Cloud Manager, read-only unless `SCM_ALLOW_WRITE=true`. TypeScript, Node 22+, vitest. Commands: `npm run build`, `npm test`, `npm run typecheck`, `npm run build:plugin`.
+MCP server for Strata Cloud Manager. The service account's role decides whether it can write; there is no read-only switch. TypeScript, Node 22+, vitest. Commands: `npm run build`, `npm test`, `npm run typecheck`, `npm run build:plugin`.
 
 ## Rules
 

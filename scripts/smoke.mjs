@@ -8,7 +8,8 @@ if (!query) throw new Error("Usage: smoke.mjs <folder> <firewall> <query>");
 const server = process.env.SMOKE_SERVER ?? "dist/index.js";
 const client = new Client({ name: "smoke", version: "1" });
 await client.connect(new StdioClientTransport({ command: process.execPath, args: [server], env: process.env }));
-const { tools } = await client.listTools();
+// The write tools have their own script, smoke-plans.mjs.
+const tools = (await client.listTools()).tools.filter(({ name }) => !/^(plan_|apply_plan$)/.test(name));
 
 const cases = [];
 for (const tool of tools) {

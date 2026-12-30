@@ -3,7 +3,7 @@ import { ScmClient } from "./api/client.js";
 import { Locations } from "./api/locations.js";
 import { PendingChanges } from "./api/pending.js";
 import { Transport } from "./api/transport.js";
-import { loadRegion, writeEnabled } from "./config.js";
+import { loadRegion } from "./config.js";
 import { registerConfigTools } from "./tools/config.js";
 import { registerIncidentTools } from "./tools/incidents.js";
 import { registerLoggingTools } from "./tools/logging.js";
@@ -15,13 +15,12 @@ import { Plans } from "./write/plans.js";
 import { registerWriteTools } from "./write/tools.js";
 import { ScmWriter } from "./write/writer.js";
 
-export const VERSION = "2.4.0";
+export const VERSION = "3.0.0";
 
 interface Settings {
   client: ScmClient;
   region?: string;
-  /** Present only in write mode; without it no tool can change anything. */
-  writer?: ScmWriter;
+  writer: ScmWriter;
 }
 
 function fromEnvironment(): Settings {
@@ -29,7 +28,7 @@ function fromEnvironment(): Settings {
   return {
     client: new ScmClient(transport),
     region: loadRegion(),
-    writer: writeEnabled() ? new ScmWriter(transport) : undefined,
+    writer: new ScmWriter(transport),
   };
 }
 
@@ -43,6 +42,6 @@ export function createServer({ client, region, writer }: Settings = fromEnvironm
   registerOperationsTools(context);
   registerIncidentTools(context);
   registerPostureTools(context);
-  if (writer) registerWriteTools(context, new Plans(server, writer));
+  registerWriteTools(context, new Plans(server, writer));
   return server;
 }
