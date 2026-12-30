@@ -1077,12 +1077,12 @@ function confirmationPages({ title, changes, impact, warnings, tooLarge }) {
   const single = layout(facts, 0);
   if (single.length <= ROWS)
     return [single.join("\n")];
-  const rows = layout(facts, width("\u25B6 [12/12, Accept = APPLY] "));
+  const rows = layout(facts, width("\u25B6 [12/12, OK = APPLY] "));
   const count = Math.ceil(rows.length / ROWS);
   if (count > MAX_PAGES)
     throw new Error(`This change is too large to review in a dialog. Nothing was changed. ${tooLarge ?? "Split it into smaller ones."}`);
   return Array.from({ length: count }, (_, index) => {
-    const step = index === count - 1 ? "Accept = APPLY" : "Accept = next";
+    const step = index === count - 1 ? "OK = APPLY" : "OK = next";
     return `${COUNTER} [${index + 1}/${count}, ${step}] ${rows.slice(index * ROWS, (index + 1) * ROWS).join("\n")}`;
   });
 }
@@ -2140,7 +2140,7 @@ var ScmWriter = class {
 };
 
 // dist/server.js
-var VERSION = "3.1.0";
+var VERSION = "3.1.1";
 function fromEnvironment() {
   const transport = new Transport();
   return {
