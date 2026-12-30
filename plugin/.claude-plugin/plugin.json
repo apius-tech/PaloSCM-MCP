@@ -8,6 +8,9 @@
   },
   "homepage": "https://github.com/apius-tech/PaloSCM-MCP",
   "repository": "https://github.com/apius-tech/PaloSCM-MCP",
+  "documentationUrl": "https://github.com/apius-tech/PaloSCM-MCP#readme",
+  "supportUrl": "https://github.com/apius-tech/PaloSCM-MCP/issues",
+  "privacyPolicyUrl": "https://github.com/apius-tech/PaloSCM-MCP#privacy",
   "license": "MIT",
   "keywords": [
     "palo-alto",
