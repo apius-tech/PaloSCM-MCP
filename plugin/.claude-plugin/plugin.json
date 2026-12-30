@@ -1,6 +1,6 @@
 {
-  "name": "palo-scm",
-  "displayName": "Palo SCM MCP",
+  "name": "apius-palo-scm",
+  "displayName": "Palo SCM MCP by Apius",
   "description": "Inspect and manage Palo Alto Networks firewalls in Strata Cloud Manager from Claude: rules, objects, network, incidents, unused and overly broad rules. The service account's role decides what is possible; you approve every change.",
   "author": {
     "name": "Apius Technologies SA",

@@ -1,8 +1,8 @@
-# Palo SCM MCP
+# Palo SCM MCP by Apius
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-**Inspect and manage Palo Alto Networks firewalls in Strata Cloud Manager (SCM) from an AI assistant.** An [MCP](https://modelcontextprotocol.io) server for Claude Code and other MCP clients that talks directly to the SCM REST API. For firewalls and Panorama managed through the PAN-OS API, see [Palo-MCP](https://github.com/apius-tech/Palo-MCP).
+**Inspect and manage Palo Alto Networks firewalls in Strata Cloud Manager (SCM) from an AI assistant.** Made by [Apius Technologies](https://github.com/apius-tech), not by Palo Alto Networks. An [MCP](https://modelcontextprotocol.io) server for Claude Code and other MCP clients that talks directly to the SCM REST API. For firewalls and Panorama managed through the PAN-OS API, see [Palo-MCP](https://github.com/apius-tech/Palo-MCP).
 
 > **Warning:** this server gives an AI model access to your firewall configuration. Models make mistakes. Give the service account only the role it needs, and read every change before you approve it.
 
@@ -18,10 +18,10 @@ You need Node.js 22.19 or later and an SCM service account: in SCM open **Common
 
 ```sh
 claude plugin marketplace add apius-tech/PaloSCM-MCP@claude-plugin
-claude plugin install palo-scm@apius-palo-scm
+claude plugin install apius-palo-scm@apius-palo-scm
 ```
 
-Then run `/plugin configure palo-scm@apius-palo-scm` in Claude Code.
+Then run `/plugin configure apius-palo-scm@apius-palo-scm` in Claude Code.
 
 ### Other MCP clients
 
