@@ -14,4 +14,4 @@ Changes land in the **candidate** configuration. Only a push affects traffic.
 5. **Push separately.** Use `plan_push` only when the user asks for it. Put the ticket number in the description; ask if you don't know it. If the plan says the full list is unknown, have the user check it in SCM first.
 6. **Verify.** After a push call `get_push_result` until it stops running and report the result for every firewall. Then check `list_pending_changes`.
 
-If the connection breaks during a change, read the current state first: the change may have been made. If there are no `plan_*` tools, the server is read-only. Tell the user and don't work around it.
+If the connection breaks during a change, read the current state first: the change may have been made. If SCM answers that the role doesn't allow a change, tell the user and don't work around it.

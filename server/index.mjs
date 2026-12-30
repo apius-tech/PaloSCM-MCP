@@ -18,7 +18,6 @@ function loadRegion(env = process.env) {
     throw new Error("SCM_REGION must be a region name such as de or americas.");
   return region;
 }
-var writeEnabled = (env = process.env) => env.SCM_ALLOW_WRITE === "true";
 var KEYCHAIN_SERVICE = "PaloSCM-MCP";
 async function readSecret(command, args) {
   try {
@@ -1888,13 +1887,13 @@ var ScmWriter = class {
 };
 
 // dist/server.js
-var VERSION = "2.4.0";
+var VERSION = "3.0.0";
 function fromEnvironment() {
   const transport = new Transport();
   return {
     client: new ScmClient(transport),
     region: loadRegion(),
-    writer: writeEnabled() ? new ScmWriter(transport) : void 0
+    writer: new ScmWriter(transport)
   };
 }
 function createServer({ client, region, writer } = fromEnvironment()) {
@@ -1907,8 +1906,7 @@ function createServer({ client, region, writer } = fromEnvironment()) {
   registerOperationsTools(context);
   registerIncidentTools(context);
   registerPostureTools(context);
-  if (writer)
-    registerWriteTools(context, new Plans(server, writer));
+  registerWriteTools(context, new Plans(server, writer));
   return server;
 }
 
