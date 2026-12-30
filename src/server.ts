@@ -6,6 +6,7 @@ import { Transport } from "./api/transport.js";
 import { loadRegion } from "./config.js";
 import { registerConfigTools } from "./tools/config.js";
 import { registerIncidentTools } from "./tools/incidents.js";
+import { registerLiveTools } from "./tools/live.js";
 import { registerLoggingTools } from "./tools/logging.js";
 import { registerOperationsTools } from "./tools/operations.js";
 import { registerPostureTools } from "./tools/posture.js";
@@ -40,6 +41,7 @@ export function createServer({ client, region, writer }: Settings = fromEnvironm
   registerSearchTools(context);
   registerLoggingTools(context);
   registerOperationsTools(context);
+  registerLiveTools(context);
   registerIncidentTools(context);
   registerPostureTools(context);
   registerWriteTools(context, new Plans(server, writer));

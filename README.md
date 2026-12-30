@@ -72,6 +72,7 @@ Then run `/plugin configure palo-scm@apius-palo-scm` in Claude Code.
 | `get_device_settings` | management, DNS/NTP, sessions, updates |
 | `get_identity` | authentication, server profiles, certificates |
 | `find_object` | an object by name or IP, with the groups and rules that use it |
+| `get_live_state` | current routes and interface state from the firewall itself (needs a role above View Only) |
 | `get_logging`, `get_sls_forwarding` | where logs go from the firewalls and from Strata Logging Service |
 | `summarize_incidents`, `list_incidents`, `get_incident` | SCM incidents with remediation |
 | `get_zero_hit_rules` | rules without hits (Config Cleanup) |

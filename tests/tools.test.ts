@@ -5,6 +5,7 @@ import type { Item, Query, ScmClient } from "../src/api/client.js";
 import { createServer } from "../src/server.js";
 import type { ScmWriter } from "../src/write/writer.js";
 import { prune } from "../src/tools/incidents.js";
+import { flattenRoutes, mergeInterfaces, registerLiveTools } from "../src/tools/live.js";
 import { coversIp } from "../src/tools/search.js";
 
 const DATA: Record<string, Item[]> = {
@@ -65,7 +66,7 @@ describe("tools", () => {
   it("are marked read-only unless they plan or make a change", async () => {
     const all = (await (await connect()).client.listTools()).tools;
     const tools = all.filter(({ name }) => !/^(plan_|apply_plan$)/.test(name));
-    expect(tools).toHaveLength(25);
+    expect(tools).toHaveLength(26);
     for (const tool of tools) {
       expect(tool.annotations?.readOnlyHint, tool.name).toBe(true);
       expect(tool.description, tool.name).toMatch(/^\[READ-ONLY\]/);
@@ -158,4 +159,69 @@ describe("coversIp", () => {
     [{ ip_netmask: "$lan" }, "10.0.0.1", false],
     [{ fqdn: "a.test" }, "10.0.0.1", false],
   ])("%j covers %s: %s", (address, ip, expected) => expect(coversIp(address, ip)).toBe(expected));
+});
+
+describe("live state", () => {
+  const route = (prefix: string, extra: Item = {}): Item => ({
+    prefix, protocol: "static", selected: true, installed: true, distance: 10, metric: 10, internalFlags: 73, nexthops: [{ interfaceName: "ae1", ip: "192.0.2.1", active: true, flags: "A " }], ...extra,
+  }); // prettier-ignore
+  const advanced = { R1: { "0.0.0.0/0": [route("0.0.0.0/0")], "10.0.0.0/8": [route("10.0.0.0/8")], "10.1.0.0/16": [route("10.1.0.0/16", { selected: undefined }), route("10.1.0.0/16")] } };
+  const job = "00000000-0000-4000-8000-000000000001";
+
+  async function live(answer: (body: Item) => Item) {
+    const bodies: Item[] = [];
+    let polls = 0;
+    const client = {
+      search: async (_name: string, body: Item) => (bodies.push(body), (polls = 0), { job_id: job }),
+      get: async () => (polls++ ? answer(bodies.at(-1)!) : { state: "pending" }),
+    };
+    let handler!: (args: Item) => Promise<{ isError?: boolean; content: Array<{ text: string }> }>;
+    const server = { registerTool: (_name: string, _config: unknown, callback: typeof handler) => (handler = callback) };
+    const locations = { resolve: async (name: string) => ({ query: name === "FW-A" ? { device: "111" } : { folder: name } }) };
+    registerLiveTools({ server, client, locations } as never, 0);
+    const call = async (args: Item) => {
+      const { isError, content } = await handler({ limit: 100, offset: 0, ...args });
+      return { failed: isError === true, text: content[0].text };
+    };
+    return { call, bodies };
+  }
+  const done = (result: unknown): Item => ({ state: "complete", results: [{ details: { msg: "ok", result } }] });
+
+  it("finds the routes to an address, the one in use first", async () => {
+    const { call, bodies } = await live(() => done(advanced));
+    const { items } = JSON.parse((await call({ type: "routes", firewall: "FW-A", route_to: "10.1.2.3" })).text);
+    expect(items.map((item: Item) => [item.prefix, item.selected])).toEqual([["10.1.0.0/16", true], ["10.1.0.0/16", false], ["10.0.0.0/8", true], ["0.0.0.0/0", true]]);
+    expect(items[0].next_hops).toEqual([{ interface: "ae1", ip: "192.0.2.1", active: true }]);
+    expect(bodies).toEqual([{ devices: ["111"], advanced: true }]);
+  });
+
+  it("falls back to the older routing engine", async () => {
+    const { call, bodies } = await live(({ advanced: flag }) => (flag ? { state: "fail", results: [] } : done({ entry: [
+      { destination: "0.0.0.0/0", flags: "A S   ", interface: "ae1", metric: 10, nexthop: "192.0.2.1", virtualRouter: "default", age: "" },
+      { destination: "10.0.0.0/8", flags: "  S   ", interface: "tunnel.1", metric: 20, nexthop: "0.0.0.0", virtualRouter: "default", age: "" },
+    ] })));
+    expect(JSON.parse((await call({ type: "routes", firewall: "FW-A", route_to: "10.1.1.1" })).text).items).toEqual([
+      { router: "default", prefix: "10.0.0.0/8", protocol: "static", selected: false, flags: "S", metric: 20, next_hops: [{ interface: "tunnel.1" }] },
+      { router: "default", prefix: "0.0.0.0/0", protocol: "static", selected: true, flags: "A S", metric: 10, next_hops: [{ interface: "ae1", ip: "192.0.2.1" }] },
+    ]);
+    expect(bodies).toHaveLength(2);
+  });
+
+  it("reports a refusal, an empty answer and a folder as errors, never as an empty list", async () => {
+    const refused = await live(() => ({ state: "fail", results: [{ details: { msg: "not connected" } }] }));
+    expect((await refused.call({ type: "interfaces", firewall: "FW-A" })).text).toContain("not connected");
+    const empty = await live(() => done(undefined));
+    for (const type of ["routes", "interfaces"]) expect((await empty.call({ type, firewall: "FW-A" })).failed).toBe(true);
+    expect((await empty.call({ type: "routes", firewall: "HQ-FW" })).text).toContain("is a folder");
+  });
+
+  it("joins the two halves of an interface and drops empty fields", () => {
+    const hw = { entry: [{ name: "e1", state: "up", speed: 1000, duplex: "full", mac: "m", fec: "auto" }] };
+    const ifnet = { entry: [{ name: "e1", ip: "10.0.0.1/24", zone: "LAN", fwd: "lr:R1", tag: 0, addr6: "", "dyn-addr": "" }, { name: "e1.5", ip: "N/A", zone: "DMZ", fwd: "lr:R1", tag: 5 }] };
+    expect(mergeInterfaces({ result: { hw, ifnet } })).toEqual([
+      { name: "e1", state: "up", speed: 1000, duplex: "full", mac: "m", ip: "10.0.0.1/24", zone: "LAN", forwarding: "lr:R1" },
+      { name: "e1.5", zone: "DMZ", forwarding: "lr:R1", vlan: 5 },
+    ]);
+    expect(flattenRoutes({ R1: null, R2: {} })).toEqual([]);
+  });
 });
