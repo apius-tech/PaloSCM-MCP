@@ -87,13 +87,13 @@ With `SCM_ALLOW_WRITE=true` and a service account that may write:
 
 | Tool | Does |
 |---|---|
-| `plan_address`, `plan_address_group`, `plan_security_rule`, `plan_rule_move` | prepares a change and shows the difference; changes nothing |
+| `plan_address`, `plan_address_group`, `plan_service`, `plan_service_group`, `plan_tag`, `plan_security_rule`, `plan_rule_move` | prepares a change and shows the difference; changes nothing |
 | `plan_push` | prepares a push to the firewalls, limited to this service account's own changes |
 | `apply_plan` | carries out one plan after you approve it |
 
 - **Approval comes from a person.** The server asks through [MCP elicitation](https://modelcontextprotocol.io/specification/2025-06-18/client/elicitation) and shows the exact change, the firewalls it reaches and warnings, for example about very broad rules. A client without elicitation can't change anything. An automation that you set up to answer such dialogs bypasses this protection.
 - **What you approve is what runs.** A plan works once, expires after 30 minutes, and is refused if the item changed in the meantime.
-- **Small scope.** Only addresses, static address groups and security rules can be changed. Changes stay in the candidate until a separately approved push.
+- **Small scope.** Only addresses, static address groups, services, service groups, tags and security rules can be changed. Changes stay in the candidate until a separately approved push.
 - **Separate account.** Register the server a second time for writing and keep the everyday one on View Only. The account's role is the final safeguard.
 
 ## Privacy
