@@ -1,5 +1,9 @@
 # Changelog
 
+## 3.1.1
+
+Long approval dialogs say "OK = next" instead of "Accept = next": the button is called Submit in the Claude desktop app.
+
 ## 3.1.0
 
 New write tool `plan_nat_rule` for source and destination NAT. SCM's API can't move NAT rules: a new one goes to the bottom of its section, and you move it in the SCM panel.

@@ -1,6 +1,6 @@
 {
   "name": "palo-scm-mcp",
-  "version": "3.1.0",
+  "version": "3.1.1",
   "private": true,
   "description": "MCP server for Palo Alto Networks Strata Cloud Manager",
   "author": "Apius Technologies SA",
