@@ -34,6 +34,7 @@ const LICENSE_RE = /^(licen[cs]e|copying|notice)([.-][\w.-]+)?$/i;
 
 const FILES = [
   ["plugin/.claude-plugin/marketplace.json", ".claude-plugin/marketplace.json"],
+  ["plugin/.claude-plugin/icon.png", ".claude-plugin/icon.png"],
   ["plugin/.mcp.json", ".mcp.json"],
   ["README.md", "README.md"],
   ["plugin/skills", "skills"],
