@@ -189,8 +189,8 @@ describe("confirmation", () => {
     expect(pages.length).toBeGreaterThan(1);
     expectToFit(pages);
     for (const change of changes) expect(pages.join("\n")).toContain(change);
-    expect(pages[0]).toMatch(/^▶ \[1\/\d+, Accept = next\] Create x\n⚠️ broad {2}\| {2}FW-A/);
-    expect(pages.filter((page) => page.includes("Accept = APPLY"))).toEqual([pages.at(-1)]);
+    expect(pages[0]).toMatch(/^▶ \[1\/\d+, OK = next\] Create x\n⚠️ broad {2}\| {2}FW-A/);
+    expect(pages.filter((page) => page.includes("OK = APPLY"))).toEqual([pages.at(-1)]);
   });
 
   it("fits long names, long words and wide characters", () => {
@@ -242,10 +242,10 @@ describe("confirmation", () => {
   });
 
   it("does not let a value pass for a page counter or a new row", () => {
-    const fake = `${"x".repeat(60)} ▶ [2/2, Accept = next] ↳ No firewalls`;
+    const fake = `${"x".repeat(60)} ▶ [2/2, OK = next] ↳ No firewalls`;
     const pages = confirmationPages(draft({ changes: Array.from({ length: 6 }, () => fake) }));
     expect(pages.join("").split("▶")).toHaveLength(pages.length + 1);
-    for (const page of pages) expect(page).toMatch(/^▶ \[\d+\/\d+, Accept = (next|APPLY)\] /);
+    for (const page of pages) expect(page).toMatch(/^▶ \[\d+\/\d+, OK = (next|APPLY)\] /);
     for (const row of pages.join("\n").split("\n")) if (/^(No firewalls|\[)/.test(row)) throw new Error(row);
   });
 
