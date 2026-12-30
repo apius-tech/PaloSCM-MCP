@@ -620,7 +620,7 @@ export function registerWriteTools(context: Context, plans: Plans): void {
           ...(!rule.source_translation && !redirects ? ["No translation: matching traffic is excluded from NAT"] : []),
           ...(isStatic?.bi_directional === "yes" ? ["Also translates incoming traffic, from any zone"] : []),
           ...(redirects && (await openAddresses(rule.destination, target)).open ? ["Redirects traffic to (almost) every address"] : []),
-          ...(verb === "create" ? ["Goes last: a broader rule above may take its traffic. Move it in SCM"] : []),
+          ...(verb === "create" ? ["Goes last. If a broader rule is above it, move it in SCM"] : []),
         ];
       };
       // Whichever translation is given, or "none", takes the place of the old one of any type.
