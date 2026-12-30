@@ -213,7 +213,12 @@ var Transport = class {
 // dist/api/client.js
 var PAGE_SIZE = 1e3;
 var READ_PATH = /^(\/(v\d+\.\d+|[A-Za-z0-9_-]+))+$/;
-var SEARCHES = { incidents: "/incidents/v1/search" };
+var SEARCHES = {
+  incidents: "/incidents/v1/search",
+  // These start a show command on a firewall; the answer is read from its job.
+  routes: "/operations/v1/jobs/route-table",
+  interfaces: "/operations/v1/jobs/device-interfaces"
+};
 var ScmClient = class {
   transport;
   constructor(transport = new Transport()) {
@@ -665,161 +670,13 @@ function registerIncidentTools(context) {
   });
 }
 
-// dist/tools/logging.js
-function registerLoggingTools(context) {
-  const { client, locations } = context;
-  readTool(context, "get_logging", "Get Logging Overview", "Where logs go for a folder or firewall: log forwarding profiles and their targets, syslog/HTTP servers, log match lists (system, config, GlobalProtect...) and which profile the enabled security rules use. Does not show log collectors set locally on a firewall.", { location }, async ({ location: input }) => {
-    const { name: name2, query } = await locations.resolve(input);
-    const [profiles, syslog, http, rules, ...lists] = await Promise.all([
-      client.list(OBJECTS["log-forwarding-profiles"], query),
-      client.list(OBJECTS["syslog-server-profiles"], query),
-      client.list(OBJECTS["http-server-profiles"], query),
-      fetchRules(client, "security", query),
-      ...MATCH_LISTS.map((list) => client.list(matchListPath(list), query))
-    ]);
-    const usage = {};
-    for (const rule of rules) {
-      if (rule.disabled)
-        continue;
-      const profile = typeof rule.log_setting === "string" ? rule.log_setting : "(no log forwarding profile)";
-      usage[profile] = (usage[profile] ?? 0) + 1;
-    }
-    return {
-      location: name2,
-      enabled_rules_by_log_forwarding_profile: usage,
-      log_forwarding_profiles: profiles.map((profile) => ({
-        name: profile.name,
-        folder: profile.folder,
-        targets: (profile.match_list ?? []).map((match) => ({
-          log_type: match.log_type,
-          filter: match.filter,
-          cloud_or_panorama: match.send_to_panorama ?? false,
-          syslog: match.send_syslog,
-          http: match.send_http
-        }))
-      })),
-      syslog_server_profiles: syslog,
-      http_server_profiles: http,
-      match_lists: Object.fromEntries(MATCH_LISTS.map((list, index) => [list, lists[index]]))
-    };
-  });
-  readTool(context, "get_sls_forwarding", "Get Strata Logging Service Forwarding", "Profiles that forward logs from Strata Logging Service to external syslog, HTTPS or e-mail receivers such as a SIEM.", {}, async () => {
-    const types = ["syslog", "https", "email"];
-    const results = await Promise.all(types.map((type) => client.get(`/logging-service/logforwarding/v1/${type}-profiles`, {}, { host: "sase" })));
-    return Object.fromEntries(types.map((type, index) => [type, results[index].profiles ?? results[index]]));
-  });
-}
-
-// dist/tools/operations.js
-import { z as z4 } from "zod";
-var limit = z4.number().int().min(1).max(200).default(20);
-var offset = z4.number().int().min(0).default(0);
-var WAIT_MS = 45e3;
-var POLL_MS = 5e3;
-function pushResult(id, jobs) {
-  const main = jobs.find((job) => String(job.id) === id);
-  if (!main)
-    throw new Error(`No push job ${id} among the latest 200 jobs.`);
-  if (String(main.parent_id ?? "0") !== "0")
-    throw new Error(`Job ${id} covers a single firewall. Use its main job: ${main.parent_id}.`);
-  const state = (job) => job.result_str === "OK" && job.status_str === "FIN" ? "succeeded" : job.result_str === "PEND" ? "running" : "failed";
-  const firewalls = jobs.filter((job) => String(job.parent_id) === id).map((job) => ({ serial: String(job.device_name), state: state(job), status: job.status_str, started: job.start_ts, ended: job.end_ts || void 0, details: job.summary }));
-  const states = firewalls.map((firewall) => firewall.state);
-  const overall = state(main) !== "succeeded" ? state(main) : !states.length || states.includes("running") ? "running" : states.includes("failed") ? "failed" : "succeeded";
-  return { job_id: id, state: overall, description: main.description, firewalls };
-}
-function registerOperationsTools(context) {
-  const { client, locations, pending } = context;
-  const base = "/config/operations/v1";
-  readTool(context, "list_jobs", "List Jobs", "Recent SCM jobs (pushes, validations), newest first, with result and errors.", { limit, offset }, (query) => client.get(`${base}/jobs`, query));
-  readTool(context, "get_job", "Get Job", "Status and details of one SCM job.", { job_id: z4.string().regex(/^\d+$/) }, ({ job_id }) => client.get(`${base}/jobs/${job_id}`));
-  readTool(context, "get_push_result", "Get Push Result", "Result of a push on every firewall it went to. Waits up to 45 seconds; call it again while the state is running, usually for 2-3 minutes.", { job_id: z4.string().regex(/^\d+$/).describe("Job ID of the push, not of a single firewall") }, async ({ job_id }) => {
-    const deadline = Date.now() + WAIT_MS;
-    for (; ; ) {
-      const { data } = await client.get(`${base}/jobs`, { limit: 200 });
-      const result = pushResult(job_id, data ?? []);
-      if (result.state !== "running" || Date.now() + POLL_MS > deadline) {
-        const devices = await client.list("/config/setup/v1/devices").catch(() => []);
-        return {
-          ...result,
-          firewalls: result.firewalls.map(({ serial, ...rest }) => ({
-            firewall: devices.find((device) => device.name === serial)?.hostname ?? serial,
-            ...rest
-          }))
-        };
-      }
-      await new Promise((resolve) => setTimeout(resolve, POLL_MS));
-    }
-  });
-  readTool(context, "list_pending_changes", "List Pending Changes", "Changes made in SCM but not pushed to the firewalls yet, by all accounts: who, where, what. Relies on an undocumented SCM API; an error means unknown, not empty.", {}, async () => {
-    try {
-      const items = await pending.list();
-      return { total: items.length, items: items.slice(0, 500) };
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : error;
-      throw new Error(`Pending changes are unknown: ${reason}. Check them in SCM: Configuration > Operations > Config Version Snapshots.`);
-    }
-  });
-  readTool(context, "list_config_versions", "List Config Versions", "History of pushed configuration versions: who, when, scope and description.", { limit, offset }, async (query) => {
-    const { data = [] } = await client.get(`${base}/config-versions`, query);
-    return { ...data.length === query.limit ? { next_offset: query.offset + query.limit } : {}, items: data };
-  });
-  readTool(context, "get_running_versions", "Get Running Versions", "Configuration version last sent to each firewall. SCM reports it before the firewall has finished, so confirm a push with get_push_result.", {}, () => client.list(`${base}/config-versions/running`));
-  readTool(context, "list_local_config_versions", "List Local Config Versions", "Versions of the firewall's own local configuration, which SCM does not manage. Useful when a firewall behaves differently than SCM shows.", { firewall: z4.string().describe("Firewall hostname or serial number") }, async ({ firewall }) => {
-    const { query } = await locations.resolve(firewall);
-    if (!query.device)
-      throw new Error(`"${firewall}" is a folder, not a firewall.`);
-    return client.get("/operations/v1/local-config/versions", query);
-  });
-}
-
-// dist/tools/posture.js
+// dist/tools/live.js
+import { isIP as isIP2 } from "node:net";
 import { z as z5 } from "zod";
-var CLEANUP = "/posture/config-cleanup/v1/zerohit-rules";
-var OPTIMIZER = "/posture/policy-optimizer/v1/security-rules";
-var CLEANUP_MANAGER = "SCM";
-var OPTIMIZER_MANAGER = "cloud_managed";
-var PAGE_SIZE2 = 200;
-var optionalLocation = location.optional().describe("Folder or firewall (its folder is used). Only rules defined directly in that folder are listed; omit for all folders.");
-var listing = { filter: paging.filter, names_only: paging.names_only, limit: paging.limit, offset: paging.offset };
-function registerPostureTools(context) {
-  const { client, locations } = context;
-  const folderOf = async (input) => input === void 0 ? void 0 : (await locations.resolve(input)).folder;
-  readTool(context, "get_zero_hit_rules", "Get Zero-Hit Rules", "Security rules without any traffic hits (Config Cleanup), longest unused first. Hits are counted since created_time, which is the import date for rules migrated to SCM, so a low days_with_zero_hits proves little. Never propose removing a rule on this alone.", {
-    location: optionalLocation,
-    min_days: z5.number().int().min(0).default(0).describe("Only rules with no hits for at least this many days"),
-    ...listing
-  }, async ({ location: input, min_days, ...options }) => {
-    const query = { manager_hostname: CLEANUP_MANAGER, location: await folderOf(input) };
-    const rules = [];
-    let analyzed;
-    for (; ; ) {
-      const { result } = await client.get(CLEANUP, { ...query, limit: PAGE_SIZE2, offset: rules.length });
-      if (result.status !== "success")
-        throw new Error(`Config Cleanup analysis is not ready (status: ${result.status}). Try again later.`);
-      analyzed = result.lastAnalysisTime;
-      rules.push(...result.data ?? []);
-      if (!result.data?.length || rules.length >= result.total)
-        break;
-    }
-    const days = (rule) => Number(rule.days_with_zero_hits ?? 0);
-    const shown = rules.filter((rule) => days(rule) >= min_days).sort((a, b) => days(b) - days(a)).map(({ location: folder2, ...rule }) => ({ ...rule, folder: folder2 }));
-    return { last_analysis: analyzed, ...page(shown, { ...options, own_only: false }) };
-  });
-  readTool(context, "list_optimizable_rules", "List Optimizable Rules", "Overly broad security rules analysed by Policy Optimizer, with traffic and session counts, busiest first. This list can't tell whether a rule has recommendations: check with get_rule_recommendations.", { location: optionalLocation, ...listing }, async ({ location: input, ...options }) => {
-    const rules = await client.list(OPTIMIZER, { manager_hostname: OPTIMIZER_MANAGER, location: await folderOf(input) });
-    const shown = rules.sort((a, b) => Number(b.sessions ?? 0) - Number(a.sessions ?? 0)).map(({ location: folder2, recommendation_count, manager_hostname, platform, ...rule }) => ({ ...rule, folder: folder2 }));
-    if (!options.names_only)
-      return page(shown, { ...options, own_only: false });
-    const { items, ...rest } = page(shown, { ...options, names_only: false, own_only: false });
-    return { ...rest, items: items.map(({ id, name: name2, folder: folder2 }) => ({ id, name: name2, folder: folder2 })) };
-  });
-  readTool(context, "get_rule_recommendations", "Get Rule Recommendations", "Narrower rules that Policy Optimizer proposes in place of one broad rule, based on observed traffic. Traffic outside the analysed period is not covered.", { rule_id: z5.uuid().describe("id from list_optimizable_rules") }, ({ rule_id }) => client.get(`${OPTIMIZER}/${rule_id}`, { manager_hostname: OPTIMIZER_MANAGER }));
-}
 
 // dist/tools/search.js
 import { BlockList, isIP } from "node:net";
-import { z as z6 } from "zod";
+import { z as z4 } from "zod";
 function coversIp(address, ip) {
   const family = isIP(ip) === 6 ? "ipv6" : "ipv4";
   const block = new BlockList();
@@ -878,7 +735,7 @@ async function rulesUsing(client, scope, names2) {
 var MAX_RESULTS = 100;
 function registerSearchTools(context) {
   const { client, locations } = context;
-  readTool(context, "find_object", "Find Object", "Find address, service, tag and EDL objects by name, value or IP (an IP also matches the subnets and ranges containing it), then show the groups and rules that use them. Rules that match through 'any' or a zone alone are not listed.", { query: z6.string().min(2), location }, async ({ query, location: input }) => {
+  readTool(context, "find_object", "Find Object", "Find address, service, tag and EDL objects by name, value or IP (an IP also matches the subnets and ranges containing it), then show the groups and rules that use them. Rules that match through 'any' or a zone alone are not listed.", { query: z4.string().min(2), location }, async ({ query, location: input }) => {
     const scope = await locations.resolve(input);
     const types = ["addresses", "address-groups", "services", "service-groups", "tags", "external-dynamic-lists"];
     const lists = await Promise.all(types.map((type) => client.list(OBJECTS[type], scope.query)));
@@ -899,12 +756,272 @@ function registerSearchTools(context) {
   });
 }
 
-// dist/tools/setup.js
+// dist/tools/live.js
+var POLL_MS = 1500;
+var MAX_POLLS = 30;
+var UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+var isObject = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
+var present = (item) => Object.fromEntries(Object.entries(item).filter(([, value]) => !["", "N/A", void 0].includes(value)));
+function flattenRoutes(result) {
+  return Object.entries(result).flatMap(([router, prefixes]) => Object.values(isObject(prefixes) ? prefixes : {}).flatMap((routes) => (Array.isArray(routes) ? routes : []).map((route) => ({
+    router,
+    prefix: route.prefix,
+    protocol: route.protocol,
+    selected: route.selected === true,
+    installed: route.installed === true,
+    distance: route.distance,
+    metric: route.metric,
+    uptime: route.uptime,
+    next_hops: (route.nexthops ?? []).map((hop) => present({ interface: hop.interfaceName, ip: hop.ip, active: hop.active === true, blackhole: hop.blackhole }))
+  }))));
+}
+var PROTOCOLS = { B: "bgp", C: "connected", H: "local", O: "ospf", R: "rip", S: "static" };
+function legacyRoutes(result) {
+  return (Array.isArray(result.entry) ? result.entry : []).map((route) => {
+    const flags = String(route.flags ?? "").trim();
+    const active = flags.startsWith("A");
+    const letter = [...flags.slice(active ? 1 : 0)].find((flag) => flag in PROTOCOLS);
+    return present({
+      router: route.virtualRouter,
+      prefix: route.destination,
+      protocol: letter && PROTOCOLS[letter],
+      selected: active,
+      flags,
+      metric: route.metric,
+      next_hops: [present({ interface: route.interface, ip: route.nexthop === "0.0.0.0" ? void 0 : route.nexthop })]
+    });
+  });
+}
+function mergeInterfaces(result) {
+  const entries = (part) => {
+    const entry = isObject(part) ? part.entry : void 0;
+    return Array.isArray(entry) ? entry : isObject(entry) ? [entry] : [];
+  };
+  const { hw, ifnet } = isObject(result.result) ? result.result : result;
+  const all = /* @__PURE__ */ new Map();
+  for (const { name: name2, state, speed, duplex, mac } of entries(hw))
+    all.set(String(name2), { name: name2, state, speed, duplex, mac });
+  for (const { name: name2, ip, addr6, zone, fwd, tag, "dyn-addr": dynamic } of entries(ifnet)) {
+    all.set(String(name2), { name: name2, ...all.get(String(name2)), ip, ipv6: addr6, dynamic_ip: dynamic, zone, forwarding: fwd, vlan: tag || void 0 });
+  }
+  return [...all.values()].map(present);
+}
+function registerLiveTools(context, pollMs = POLL_MS) {
+  const { client, locations } = context;
+  const ask = async (command, serial, extra = {}) => {
+    const { job_id } = await client.search(command, { devices: [serial], ...extra });
+    if (typeof job_id !== "string" || !UUID.test(job_id))
+      throw new Error("SCM did not start the job.");
+    for (let poll = 0; poll < MAX_POLLS; poll++) {
+      await new Promise((resolve) => setTimeout(resolve, pollMs));
+      const { state, results } = await client.get(`/operations/v1/device/jobs/${job_id}`);
+      const details = results?.[0]?.details;
+      if (state === "complete")
+        return details?.result;
+      if (state === "fail" || state === "failed")
+        throw new Error(`The firewall refused: ${details?.msg ?? "no reason given"}`);
+    }
+    throw new Error("The firewall did not answer in time. Is it connected to SCM?");
+  };
+  readTool(context, "get_live_state", "Get Live State", "Current routing table or interface state, read from the firewall itself rather than from its configuration. Takes a few seconds. View Only Administrator is not enough for it.", {
+    type: z5.enum(["routes", "interfaces"]),
+    firewall: z5.string().describe("Firewall hostname or serial number"),
+    route_to: z5.string().optional().describe("Only for routes: an IP address; returns the routes that cover it, most specific first"),
+    filter: z5.string().optional().describe("Keep only items containing this text anywhere (case-insensitive)"),
+    limit: z5.number().int().min(1).max(500).default(100),
+    offset: z5.number().int().min(0).default(0)
+  }, async ({ type, firewall, route_to, filter, limit: limit2, offset: offset2 }) => {
+    if (route_to !== void 0 && (type !== "routes" || !isIP2(route_to)))
+      throw new Error("route_to goes with type routes and must be an IP address.");
+    const { query } = await locations.resolve(firewall);
+    if (!query.device)
+      throw new Error(`"${firewall}" is a folder, not a firewall.`);
+    const serial = String(query.device);
+    let items;
+    if (type === "interfaces") {
+      const result = await ask(type, serial);
+      if (!isObject(result))
+        throw new Error("The firewall returned no interfaces.");
+      items = mergeInterfaces(result);
+    } else {
+      const advanced = await ask(type, serial, { advanced: true }).catch((error) => error);
+      items = isObject(advanced) && !(advanced instanceof Error) ? flattenRoutes(advanced) : [];
+      if (!items.length) {
+        const legacy = await ask(type, serial);
+        items = isObject(legacy) ? legacyRoutes(legacy) : [];
+        if (!items.length)
+          throw advanced instanceof Error ? advanced : new Error("The firewall returned no routes.");
+      }
+    }
+    if (route_to) {
+      const length = ({ prefix }) => Number(String(prefix).split("/")[1]);
+      items = items.filter(({ prefix }) => coversIp({ ip_netmask: prefix }, route_to)).sort((a, b) => length(b) - length(a) || Number(b.selected) - Number(a.selected));
+    }
+    if (filter)
+      items = items.filter((item) => JSON.stringify(item).toLowerCase().includes(filter.toLowerCase()));
+    const end = offset2 + limit2;
+    return { total: items.length, ...end < items.length ? { next_offset: end } : {}, items: items.slice(offset2, end) };
+  });
+}
+
+// dist/tools/logging.js
+function registerLoggingTools(context) {
+  const { client, locations } = context;
+  readTool(context, "get_logging", "Get Logging Overview", "Where logs go for a folder or firewall: log forwarding profiles and their targets, syslog/HTTP servers, log match lists (system, config, GlobalProtect...) and which profile the enabled security rules use. Does not show log collectors set locally on a firewall.", { location }, async ({ location: input }) => {
+    const { name: name2, query } = await locations.resolve(input);
+    const [profiles, syslog, http, rules, ...lists] = await Promise.all([
+      client.list(OBJECTS["log-forwarding-profiles"], query),
+      client.list(OBJECTS["syslog-server-profiles"], query),
+      client.list(OBJECTS["http-server-profiles"], query),
+      fetchRules(client, "security", query),
+      ...MATCH_LISTS.map((list) => client.list(matchListPath(list), query))
+    ]);
+    const usage = {};
+    for (const rule of rules) {
+      if (rule.disabled)
+        continue;
+      const profile = typeof rule.log_setting === "string" ? rule.log_setting : "(no log forwarding profile)";
+      usage[profile] = (usage[profile] ?? 0) + 1;
+    }
+    return {
+      location: name2,
+      enabled_rules_by_log_forwarding_profile: usage,
+      log_forwarding_profiles: profiles.map((profile) => ({
+        name: profile.name,
+        folder: profile.folder,
+        targets: (profile.match_list ?? []).map((match) => ({
+          log_type: match.log_type,
+          filter: match.filter,
+          cloud_or_panorama: match.send_to_panorama ?? false,
+          syslog: match.send_syslog,
+          http: match.send_http
+        }))
+      })),
+      syslog_server_profiles: syslog,
+      http_server_profiles: http,
+      match_lists: Object.fromEntries(MATCH_LISTS.map((list, index) => [list, lists[index]]))
+    };
+  });
+  readTool(context, "get_sls_forwarding", "Get Strata Logging Service Forwarding", "Profiles that forward logs from Strata Logging Service to external syslog, HTTPS or e-mail receivers such as a SIEM.", {}, async () => {
+    const types = ["syslog", "https", "email"];
+    const results = await Promise.all(types.map((type) => client.get(`/logging-service/logforwarding/v1/${type}-profiles`, {}, { host: "sase" })));
+    return Object.fromEntries(types.map((type, index) => [type, results[index].profiles ?? results[index]]));
+  });
+}
+
+// dist/tools/operations.js
+import { z as z6 } from "zod";
+var limit = z6.number().int().min(1).max(200).default(20);
+var offset = z6.number().int().min(0).default(0);
+var WAIT_MS = 45e3;
+var POLL_MS2 = 5e3;
+function pushResult(id, jobs) {
+  const main = jobs.find((job) => String(job.id) === id);
+  if (!main)
+    throw new Error(`No push job ${id} among the latest 200 jobs.`);
+  if (String(main.parent_id ?? "0") !== "0")
+    throw new Error(`Job ${id} covers a single firewall. Use its main job: ${main.parent_id}.`);
+  const state = (job) => job.result_str === "OK" && job.status_str === "FIN" ? "succeeded" : job.result_str === "PEND" ? "running" : "failed";
+  const firewalls = jobs.filter((job) => String(job.parent_id) === id).map((job) => ({ serial: String(job.device_name), state: state(job), status: job.status_str, started: job.start_ts, ended: job.end_ts || void 0, details: job.summary }));
+  const states = firewalls.map((firewall) => firewall.state);
+  const overall = state(main) !== "succeeded" ? state(main) : !states.length || states.includes("running") ? "running" : states.includes("failed") ? "failed" : "succeeded";
+  return { job_id: id, state: overall, description: main.description, firewalls };
+}
+function registerOperationsTools(context) {
+  const { client, locations, pending } = context;
+  const base = "/config/operations/v1";
+  readTool(context, "list_jobs", "List Jobs", "Recent SCM jobs (pushes, validations), newest first, with result and errors.", { limit, offset }, (query) => client.get(`${base}/jobs`, query));
+  readTool(context, "get_job", "Get Job", "Status and details of one SCM job.", { job_id: z6.string().regex(/^\d+$/) }, ({ job_id }) => client.get(`${base}/jobs/${job_id}`));
+  readTool(context, "get_push_result", "Get Push Result", "Result of a push on every firewall it went to. Waits up to 45 seconds; call it again while the state is running, usually for 2-3 minutes.", { job_id: z6.string().regex(/^\d+$/).describe("Job ID of the push, not of a single firewall") }, async ({ job_id }) => {
+    const deadline = Date.now() + WAIT_MS;
+    for (; ; ) {
+      const { data } = await client.get(`${base}/jobs`, { limit: 200 });
+      const result = pushResult(job_id, data ?? []);
+      if (result.state !== "running" || Date.now() + POLL_MS2 > deadline) {
+        const devices = await client.list("/config/setup/v1/devices").catch(() => []);
+        return {
+          ...result,
+          firewalls: result.firewalls.map(({ serial, ...rest }) => ({
+            firewall: devices.find((device) => device.name === serial)?.hostname ?? serial,
+            ...rest
+          }))
+        };
+      }
+      await new Promise((resolve) => setTimeout(resolve, POLL_MS2));
+    }
+  });
+  readTool(context, "list_pending_changes", "List Pending Changes", "Changes made in SCM but not pushed to the firewalls yet, by all accounts: who, where, what. Relies on an undocumented SCM API; an error means unknown, not empty.", {}, async () => {
+    try {
+      const items = await pending.list();
+      return { total: items.length, items: items.slice(0, 500) };
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : error;
+      throw new Error(`Pending changes are unknown: ${reason}. Check them in SCM: Configuration > Operations > Config Version Snapshots.`);
+    }
+  });
+  readTool(context, "list_config_versions", "List Config Versions", "History of pushed configuration versions: who, when, scope and description.", { limit, offset }, async (query) => {
+    const { data = [] } = await client.get(`${base}/config-versions`, query);
+    return { ...data.length === query.limit ? { next_offset: query.offset + query.limit } : {}, items: data };
+  });
+  readTool(context, "get_running_versions", "Get Running Versions", "Configuration version last sent to each firewall. SCM reports it before the firewall has finished, so confirm a push with get_push_result.", {}, () => client.list(`${base}/config-versions/running`));
+  readTool(context, "list_local_config_versions", "List Local Config Versions", "Versions of the firewall's own local configuration, which SCM does not manage. Useful when a firewall behaves differently than SCM shows.", { firewall: z6.string().describe("Firewall hostname or serial number") }, async ({ firewall }) => {
+    const { query } = await locations.resolve(firewall);
+    if (!query.device)
+      throw new Error(`"${firewall}" is a folder, not a firewall.`);
+    return client.get("/operations/v1/local-config/versions", query);
+  });
+}
+
+// dist/tools/posture.js
 import { z as z7 } from "zod";
+var CLEANUP = "/posture/config-cleanup/v1/zerohit-rules";
+var OPTIMIZER = "/posture/policy-optimizer/v1/security-rules";
+var CLEANUP_MANAGER = "SCM";
+var OPTIMIZER_MANAGER = "cloud_managed";
+var PAGE_SIZE2 = 200;
+var optionalLocation = location.optional().describe("Folder or firewall (its folder is used). Only rules defined directly in that folder are listed; omit for all folders.");
+var listing = { filter: paging.filter, names_only: paging.names_only, limit: paging.limit, offset: paging.offset };
+function registerPostureTools(context) {
+  const { client, locations } = context;
+  const folderOf = async (input) => input === void 0 ? void 0 : (await locations.resolve(input)).folder;
+  readTool(context, "get_zero_hit_rules", "Get Zero-Hit Rules", "Security rules without any traffic hits (Config Cleanup), longest unused first. Hits are counted since created_time, which is the import date for rules migrated to SCM, so a low days_with_zero_hits proves little. Never propose removing a rule on this alone.", {
+    location: optionalLocation,
+    min_days: z7.number().int().min(0).default(0).describe("Only rules with no hits for at least this many days"),
+    ...listing
+  }, async ({ location: input, min_days, ...options }) => {
+    const query = { manager_hostname: CLEANUP_MANAGER, location: await folderOf(input) };
+    const rules = [];
+    let analyzed;
+    for (; ; ) {
+      const { result } = await client.get(CLEANUP, { ...query, limit: PAGE_SIZE2, offset: rules.length });
+      if (result.status !== "success")
+        throw new Error(`Config Cleanup analysis is not ready (status: ${result.status}). Try again later.`);
+      analyzed = result.lastAnalysisTime;
+      rules.push(...result.data ?? []);
+      if (!result.data?.length || rules.length >= result.total)
+        break;
+    }
+    const days = (rule) => Number(rule.days_with_zero_hits ?? 0);
+    const shown = rules.filter((rule) => days(rule) >= min_days).sort((a, b) => days(b) - days(a)).map(({ location: folder2, ...rule }) => ({ ...rule, folder: folder2 }));
+    return { last_analysis: analyzed, ...page(shown, { ...options, own_only: false }) };
+  });
+  readTool(context, "list_optimizable_rules", "List Optimizable Rules", "Overly broad security rules analysed by Policy Optimizer, with traffic and session counts, busiest first. This list can't tell whether a rule has recommendations: check with get_rule_recommendations.", { location: optionalLocation, ...listing }, async ({ location: input, ...options }) => {
+    const rules = await client.list(OPTIMIZER, { manager_hostname: OPTIMIZER_MANAGER, location: await folderOf(input) });
+    const shown = rules.sort((a, b) => Number(b.sessions ?? 0) - Number(a.sessions ?? 0)).map(({ location: folder2, recommendation_count, manager_hostname, platform, ...rule }) => ({ ...rule, folder: folder2 }));
+    if (!options.names_only)
+      return page(shown, { ...options, own_only: false });
+    const { items, ...rest } = page(shown, { ...options, names_only: false, own_only: false });
+    return { ...rest, items: items.map(({ id, name: name2, folder: folder2 }) => ({ id, name: name2, folder: folder2 })) };
+  });
+  readTool(context, "get_rule_recommendations", "Get Rule Recommendations", "Narrower rules that Policy Optimizer proposes in place of one broad rule, based on observed traffic. Traffic outside the analysed period is not covered.", { rule_id: z7.uuid().describe("id from list_optimizable_rules") }, ({ rule_id }) => client.get(`${OPTIMIZER}/${rule_id}`, { manager_hostname: OPTIMIZER_MANAGER }));
+}
+
+// dist/tools/setup.js
+import { z as z8 } from "zod";
 function registerSetupTools(context) {
   const { client } = context;
   readTool(context, "list_folders", "List Folders", "Folder hierarchy. Configuration in a parent folder is inherited by everything below it.", {}, async () => (await client.list("/config/setup/v1/folders")).map(({ name: name2, display_name, parent, type }) => ({ name: name2, display_name, parent, type })));
-  readTool(context, "list_devices", "List Firewalls", "Firewalls managed by SCM: folder, IP, connection, PAN-OS version and HA state.", { include_licenses: z7.boolean().default(false).describe("Add licence names and expiry dates") }, async ({ include_licenses }) => (await client.list("/config/setup/v1/devices")).map((device) => ({
+  readTool(context, "list_devices", "List Firewalls", "Firewalls managed by SCM: folder, IP, connection, PAN-OS version and HA state.", { include_licenses: z8.boolean().default(false).describe("Add licence names and expiry dates") }, async ({ include_licenses }) => (await client.list("/config/setup/v1/devices")).map((device) => ({
     hostname: device.hostname,
     serial: device.name,
     folder: device.folder,
@@ -1069,20 +1186,20 @@ var Plans = class {
 };
 
 // dist/write/tools.js
-import { z as z8 } from "zod";
+import { z as z9 } from "zod";
 
 // dist/api/ip.js
-import { isIP as isIP2 } from "node:net";
+import { isIP as isIP3 } from "node:net";
 function parseAddress(value) {
   const match = /^([^/-]+)(?:\/(\d{1,3})|-([^/-]+))?$/.exec(value);
   if (!match)
     return void 0;
   const [, first, prefix, last] = match;
-  const version = isIP2(first);
+  const version = isIP3(first);
   if (version !== 4 && version !== 6)
     return void 0;
   if (last !== void 0)
-    return isIP2(last) === version ? { version, first, last } : void 0;
+    return isIP3(last) === version ? { version, first, last } : void 0;
   if (prefix === void 0)
     return { version, first };
   return Number(prefix) <= (version === 4 ? 32 : 128) ? { version, first, prefix: Number(prefix) } : void 0;
@@ -1150,6 +1267,11 @@ var LABELS = {
   negate_destination: "Everything except the destination",
   application: "Application",
   service: "Service",
+  to_interface: "To interface",
+  source_translation: "New source",
+  destination_translation: "New destination",
+  dynamic_destination_translation: "New destination",
+  nat_type: "NAT type",
   category: "URL category",
   disabled: "Disabled",
   profile_setting: "Security profile",
@@ -1161,6 +1283,36 @@ var ORDER = [...new Set(Object.values(LABELS))];
 var HIDDEN = /* @__PURE__ */ new Set(["id", "name", "folder", "position", "policy_type"]);
 var ADDRESS_KINDS = { ip_netmask: "", ip_range: "range ", ip_wildcard: "wildcard ", fqdn: "domain " };
 var isTyped = (value) => typeof value === "object" && value !== null && "kind" in value && "value" in value;
+var only = (item, ...keys) => Object.keys(item).every((key) => keys.includes(key));
+function translation(key, value) {
+  if (value === null || typeof value !== "object")
+    return value;
+  const [[type, content] = [], ...rest] = Object.entries(value);
+  if (key === "destination_translation") {
+    const { translated_address: address2, translated_port: port } = value;
+    if (!address2 || !only(value, "translated_address", "translated_port"))
+      return value;
+    return port === void 0 ? address2 : { kind: "", value: [address2, { kind: "port ", value: port }] };
+  }
+  if (key !== "source_translation" || rest.length || content === null || typeof content !== "object")
+    return value;
+  const { translated_address: address, interface_address, bi_directional } = content;
+  if (type === "dynamic_ip_and_port" && interface_address && only(content, "interface_address")) {
+    const { interface: name2, ip } = interface_address;
+    if (name2 && only(interface_address, "interface", "ip"))
+      return { kind: "address of interface ", value: ip === void 0 ? name2 : [name2, ip] };
+  }
+  if (!address)
+    return value;
+  if (type === "dynamic_ip_and_port" && only(content, "translated_address"))
+    return { kind: "shared address ", value: address };
+  if (type === "dynamic_ip" && only(content, "translated_address"))
+    return { kind: "one address each from ", value: address };
+  if (type === "static_ip" && only(content, "translated_address", "bi_directional") && ["yes", "no", void 0].includes(bi_directional)) {
+    return { kind: bi_directional === "yes" ? "fixed, both directions: " : "fixed: ", value: address };
+  }
+  return value;
+}
 function view(item) {
   const entries = Object.entries(item).filter(([key, value]) => !HIDDEN.has(key) && value !== void 0).flatMap(([key, value]) => {
     if (key !== "protocol" || value === null || typeof value !== "object")
@@ -1172,6 +1324,8 @@ function view(item) {
   }).map(([key, value]) => {
     if (key in ADDRESS_KINDS)
       return [LABELS[key], { kind: ADDRESS_KINDS[key], value }];
+    if (key.endsWith("translation"))
+      return [LABELS[key] ?? key, translation(key, value)];
     const group = value?.group;
     return [LABELS[key] ?? key, key === "profile_setting" && Array.isArray(group) ? group : value];
   });
@@ -1215,7 +1369,8 @@ var PATHS = {
   service: OBJECTS.services,
   "service-group": OBJECTS["service-groups"],
   tag: OBJECTS.tags,
-  "security-rule": RULEBASES.security
+  "security-rule": RULEBASES.security,
+  "nat-rule": RULEBASES.nat
 };
 var LABELS2 = {
   address: "address",
@@ -1223,8 +1378,11 @@ var LABELS2 = {
   service: "service",
   "service-group": "service group",
   tag: "tag",
-  "security-rule": "security rule"
+  "security-rule": "security rule",
+  "nat-rule": "NAT rule"
 };
+var RULEBASE = { "security-rule": "security", "nat-rule": "nat" };
+var isRule = (resource) => resource in RULEBASE;
 var TAGGED = { addresses: "address", "address-groups": "address group", services: "service", "service-groups": "service group", "dynamic-user-groups": "dynamic user group" };
 var COLORS = [
   "Red",
@@ -1291,16 +1449,33 @@ var mayMatch = (group, tags2) => {
 var isWideService = ({ protocol }) => Object.values(protocol ?? {}).some(({ port }) => typeof port === "string" && isWide(port));
 var filterTags = (filter) => [...filter.matchAll(/'([^']*)'|"([^"]*)"|[^\s()'"]+/g)].map(([all, single, double]) => single ?? double ?? all);
 var NOT_LIVE = "Not live until a push";
-var name = z8.string().min(1).max(63);
+var name = z9.string().min(1).max(63);
 var NEW_NAME = /^[A-Za-z0-9_][A-Za-z0-9 _.-]*$/;
-var action = z8.enum(["create", "update", "delete"]);
-var folder = z8.string().describe("Folder where the item is (or will be) defined. Not a firewall.");
-var names = z8.array(z8.string().min(1)).min(1);
-var description = z8.string().max(1023).optional();
-var tags = z8.array(z8.string()).optional();
-var placement = z8.object({ where: z8.enum(["top", "bottom", "before", "after"]), rule: z8.string().optional().describe("Reference rule for before/after") }).refine(({ where, rule }) => (where === "before" || where === "after") === (rule !== void 0), "before/after need `rule`; top/bottom must not have it");
+var action = z9.enum(["create", "update", "delete"]);
+var folder = z9.string().describe("Folder where the item is (or will be) defined. Not a firewall.");
+var names = z9.array(z9.string().min(1)).min(1);
+var description = z9.string().max(1023).optional();
+var tags = z9.array(z9.string()).optional();
+var placement = z9.object({ where: z9.enum(["top", "bottom", "before", "after"]), rule: z9.string().optional().describe("Reference rule for before/after") }).refine(({ where, rule }) => (where === "before" || where === "after") === (rule !== void 0), "before/after need `rule`; top/bottom must not have it");
 var isLiteral = (value) => parseAddress(value) !== void 0;
 var defined = (item) => Object.fromEntries(Object.entries(item).filter(([, value]) => value !== void 0));
+function sourceTranslation({ type, interface: name2, addresses, bidirectional }) {
+  if (type === "interface" !== (name2 !== void 0))
+    throw new Error("`interface` goes with type interface, and only with it.");
+  if (type !== "interface" && !addresses)
+    throw new Error(`Type ${type} needs addresses.`);
+  if ((type === "interface" || type === "static") && addresses && addresses.length > 1)
+    throw new Error(`Type ${type} takes only one address.`);
+  if (type !== "static" && bidirectional !== void 0)
+    throw new Error("Only a static translation can be bidirectional.");
+  if (type === "interface")
+    return { dynamic_ip_and_port: { interface_address: defined({ interface: name2, ip: addresses?.[0] }) } };
+  if (type === "shared")
+    return { dynamic_ip_and_port: { translated_address: addresses } };
+  if (type === "pool")
+    return { dynamic_ip: { translated_address: addresses } };
+  return { static_ip: defined({ translated_address: addresses?.[0], bi_directional: bidirectional ? "yes" : void 0 }) };
+}
 function registerWriteTools(context, plans) {
   const { client, locations, pending } = context;
   const planTool = (toolName, title, text, shape, handler) => registerTool(context, toolName, title, `[PLAN ONLY] ${text} Changes nothing by itself: returns a plan for apply_plan.`, shape, { readOnlyHint: true, destructiveHint: false, idempotentHint: true }, async (args) => plans.add(await handler(args)));
@@ -1314,7 +1489,10 @@ function registerWriteTools(context, plans) {
     const firewalls = await locations.firewallsUnder(target);
     return firewalls.length ? `Firewalls: ${firewalls.join(", ")}` : `No firewalls in ${target}`;
   };
-  const listAll = (resource, query) => resource === "security-rule" ? fetchRules(client, "security", query) : client.list(PATHS[resource], query);
+  const listAll = (resource, query) => {
+    const rulebase = RULEBASE[resource];
+    return rulebase ? fetchRules(client, rulebase, query) : client.list(PATHS[resource], query);
+  };
   const own = async (resource, wanted, target) => {
     const found = (await listAll(resource, { folder: target })).filter((item2) => item2.name === wanted);
     const item = found.find((candidate) => candidate.folder === target && !candidate.snippet);
@@ -1426,7 +1604,7 @@ function registerWriteTools(context, plans) {
     const id = String(item.id);
     if (verb === "delete") {
       let leaves = [];
-      if (resource !== "security-rule") {
+      if (!isRule(resource)) {
         const { holders, rules, warnings } = await usage(resource, wanted, target, tagsOf(item));
         leaves = warnings;
         const users = [...holders, ...rules];
@@ -1453,7 +1631,7 @@ function registerWriteTools(context, plans) {
       throw new Error("This update would change nothing.");
     const title = `Update ${label} ${JSON.stringify(wanted)} in ${target}`;
     let joins = [];
-    if (resource !== "security-rule") {
+    if (!isRule(resource)) {
       const { rules, warnings } = await usage(resource, wanted, target, [...tagsOf(item), ...tagsOf(body)]);
       joins = warnings;
       const none = warnings.length ? "No direct use in rules" : "Not used by any rule";
@@ -1526,7 +1704,7 @@ function registerWriteTools(context, plans) {
     const wide = withParentGroups(new Set(services.filter(isWideService).map((item) => String(item.name))), groups);
     return list.some((value) => wide.has(value));
   };
-  planTool("plan_address", "Plan Address Change", "Creates, updates or deletes an address object. Give exactly one of ip_netmask, ip_range, fqdn when creating.", { action, name, folder, ip_netmask: z8.string().optional(), ip_range: z8.string().optional(), fqdn: z8.string().optional(), description, tag: tags }, async ({ action: verb, name: wanted, folder: input, description: text, tag, ...values }) => {
+  planTool("plan_address", "Plan Address Change", "Creates, updates or deletes an address object. Give exactly one of ip_netmask, ip_range, fqdn when creating.", { action, name, folder, ip_netmask: z9.string().optional(), ip_range: z9.string().optional(), fqdn: z9.string().optional(), description, tag: tags }, async ({ action: verb, name: wanted, folder: input, description: text, tag, ...values }) => {
     const target = (await container(input)).folder;
     const value = defined(values);
     const count = Object.keys(value).length;
@@ -1570,7 +1748,7 @@ function registerWriteTools(context, plans) {
       }
     });
   });
-  planTool("plan_service", "Plan Service Change", 'Creates, updates or deletes a TCP or UDP service. A new one needs protocol and port. Ports: "443", "80,8080" or "8000-8100".', { action, name, folder, protocol: z8.enum(["tcp", "udp"]).optional(), port: z8.string().optional(), source_port: z8.string().optional(), description, tag: tags }, async ({ action: verb, name: wanted, folder: input, protocol, port, source_port, description: text, tag }) => {
+  planTool("plan_service", "Plan Service Change", 'Creates, updates or deletes a TCP or UDP service. A new one needs protocol and port. Ports: "443", "80,8080" or "8000-8100".', { action, name, folder, protocol: z9.enum(["tcp", "udp"]).optional(), port: z9.string().optional(), source_port: z9.string().optional(), description, tag: tags }, async ({ action: verb, name: wanted, folder: input, protocol, port, source_port, description: text, tag }) => {
     const target = (await container(input)).folder;
     for (const value of [port, source_port]) {
       if (value !== void 0 && countPorts(value) === void 0)
@@ -1609,7 +1787,16 @@ function registerWriteTools(context, plans) {
       warnings: async (after) => await openServices(after.members, target) ? [WIDE] : []
     });
   });
-  planTool("plan_tag", "Plan Tag Change", "Creates, updates or deletes a tag. A tag can't be renamed.", { action, name: z8.string().min(1).max(127), folder, color: z8.enum(COLORS).optional(), comments: z8.string().max(1023).optional() }, async ({ action: verb, name: wanted, folder: input, ...fields }) => draft("tag", verb, wanted, (await container(input)).folder, defined(fields)));
+  planTool("plan_tag", "Plan Tag Change", "Creates, updates or deletes a tag. A tag can't be renamed.", { action, name: z9.string().min(1).max(127), folder, color: z9.enum(COLORS).optional(), comments: z9.string().max(1023).optional() }, async ({ action: verb, name: wanted, folder: input, ...fields }) => draft("tag", verb, wanted, (await container(input)).folder, defined(fields)));
+  const requireZones = async (values, target) => {
+    const zones = values.filter((zone) => zone !== "any");
+    if (!zones.length)
+      return;
+    const known = new Set((await client.list(NETWORK.zones, { folder: target })).map((zone) => zone.name));
+    const unknown = zones.filter((zone) => !known.has(zone));
+    if (unknown.length)
+      throw new Error(`Unknown zones in ${target}: ${unknown.join(", ")}.`);
+  };
   const ruleWarnings = async (rule, target) => {
     const has = (key) => Array.isArray(rule[key]) && rule[key].includes("any");
     const [source, destination, service] = await Promise.all([
@@ -1644,13 +1831,13 @@ function registerWriteTools(context, plans) {
     application: names.optional(),
     service: names.optional(),
     category: names.optional(),
-    rule_action: z8.enum(["allow", "deny", "drop", "reset-client", "reset-server", "reset-both"]).optional(),
-    disabled: z8.boolean().optional(),
-    log_setting: z8.string().optional().describe("Log forwarding profile"),
-    profile_group: z8.string().optional().describe("Security profile group"),
+    rule_action: z9.enum(["allow", "deny", "drop", "reset-client", "reset-server", "reset-both"]).optional(),
+    disabled: z9.boolean().optional(),
+    log_setting: z9.string().optional().describe("Log forwarding profile"),
+    profile_group: z9.string().optional().describe("Security profile group"),
     description,
     tag: tags,
-    position: z8.enum(["pre", "post"]).default("pre").describe("Section for a new rule"),
+    position: z9.enum(["pre", "post"]).default("pre").describe("Section for a new rule"),
     place: placement.optional().describe("Where to put a new rule")
   }, async ({ action: verb, name: wanted, folder: input, rule_action, profile_group, position, place, description: text, ...rest }) => {
     const target = (await container(input)).folder;
@@ -1665,13 +1852,7 @@ function registerWriteTools(context, plans) {
     if (verb !== "delete") {
       await requireAddresses([...rest.source ?? [], ...rest.destination ?? []], target);
       await requireServices(rest.service ?? [], target);
-      const zones = [...rest.from ?? [], ...rest.to ?? []].filter((zone) => zone !== "any");
-      if (zones.length) {
-        const known = new Set((await client.list(NETWORK.zones, { folder: target })).map((zone) => zone.name));
-        const unknown = zones.filter((zone) => !known.has(zone));
-        if (unknown.length)
-          throw new Error(`Unknown zones in ${target}: ${unknown.join(", ")}.`);
-      }
+      await requireZones([...rest.from ?? [], ...rest.to ?? []], target);
     }
     if (verb !== "create")
       return draft("security-rule", verb, wanted, target, fields, { warnings: ruleWarnings });
@@ -1682,6 +1863,76 @@ function registerWriteTools(context, plans) {
       warnings: ruleWarnings,
       position,
       place: place && await resolvePlacement(place, target, position)
+    });
+  });
+  planTool("plan_nat_rule", "Plan NAT Rule Change", "Creates, updates or deletes a NAT rule. Zones and addresses are those of the original packet. A new rule needs from, to, source and destination; it goes to the bottom of its section, behind broader rules, and only a person can move it, in the SCM panel. NAT alone allows no traffic: that takes a security rule.", {
+    action,
+    name,
+    folder,
+    from: names.optional(),
+    to: z9.string().min(1).optional().describe("Destination zone, before translation"),
+    to_interface: z9.string().min(1).optional(),
+    source: names.optional(),
+    destination: names.optional(),
+    service: z9.string().min(1).optional().describe('One service or service group; "any" for a new rule by default'),
+    source_translation: z9.union([
+      z9.literal("none"),
+      z9.object({
+        type: z9.enum(["interface", "shared", "pool", "static"]).describe("interface: address of an interface; shared: many hosts behind these addresses (ports change); pool: one address per host; static: fixed 1:1"),
+        interface: z9.string().min(1).optional().describe("Only for type interface"),
+        addresses: names.optional().describe("New source addresses. For interface: at most one, when it has several"),
+        bidirectional: z9.boolean().optional().describe("Only for static: also translate incoming traffic")
+      })
+    ]).optional(),
+    destination_translation: z9.union([z9.literal("none"), z9.object({ address: z9.string().min(1), port: z9.number().int().min(1).max(65535).optional() })]).optional(),
+    disabled: z9.boolean().optional(),
+    description,
+    tag: tags,
+    position: z9.enum(["pre", "post"]).default("pre").describe("Section for a new rule")
+  }, async ({ action: verb, name: wanted, folder: input, to, source_translation, destination_translation, position, description: text, ...rest }) => {
+    const target = (await container(input)).folder;
+    const fields = defined({
+      ...rest,
+      to: to === void 0 ? void 0 : [to],
+      description: text,
+      source_translation: source_translation === "none" || !source_translation ? void 0 : sourceTranslation(source_translation),
+      destination_translation: destination_translation === "none" || !destination_translation ? void 0 : defined({ translated_address: destination_translation.address, translated_port: destination_translation.port })
+    });
+    if (verb !== "delete") {
+      const translated = [
+        ...typeof source_translation === "object" ? source_translation.addresses ?? [] : [],
+        ...typeof destination_translation === "object" ? [destination_translation.address] : []
+      ];
+      if (translated.includes("any"))
+        throw new Error(`Traffic can't be translated to "any".`);
+      await requireAddresses([...rest.source ?? [], ...rest.destination ?? [], ...translated], target);
+      if (rest.service === "application-default")
+        throw new Error('A NAT rule needs a service or "any", not "application-default".');
+      await requireServices(rest.service ? [rest.service] : [], target);
+      await requireZones([...rest.from ?? [], ...to ? [to] : []], target);
+    }
+    const warnings = async (rule) => {
+      const isStatic = rule.source_translation?.static_ip;
+      const redirects = rule.destination_translation ?? rule.dynamic_destination_translation;
+      return [
+        ...!rule.source_translation && !redirects ? ["No translation: matching traffic is excluded from NAT"] : [],
+        ...isStatic?.bi_directional === "yes" ? ["Also translates incoming traffic, from any zone"] : [],
+        ...redirects && (await openAddresses(rule.destination, target)).open ? ["Redirects traffic to (almost) every address"] : [],
+        ...verb === "create" ? ["Goes last. If a broader rule is above it, move it in SCM"] : []
+      ];
+    };
+    const replaces = [
+      ...source_translation ? ["source_translation"] : [],
+      ...destination_translation ? ["destination_translation", "dynamic_destination_translation"] : []
+    ];
+    if (verb !== "create")
+      return draft("nat-rule", verb, wanted, target, fields, { warnings, replaces });
+    const missing = ["from", "to", "source", "destination"].filter((key) => fields[key] === void 0);
+    if (missing.length)
+      throw new Error(`A new rule needs: ${missing.join(", ")}.`);
+    return draft("nat-rule", verb, wanted, target, { service: "any", nat_type: "ipv4", ...fields }, {
+      warnings,
+      position
     });
   });
   const placementNames = /* @__PURE__ */ new Map();
@@ -1695,7 +1946,7 @@ function registerWriteTools(context, plans) {
     placementNames.set(String(reference.item.id), rule);
     return { destination: where, destination_rule: String(reference.item.id) };
   };
-  planTool("plan_rule_move", "Plan Rule Move", "Moves a security rule within its section (pre or post) of the folder. The first matching rule wins, so check with get_rules what the move overtakes.", { name: z8.string().min(1), folder, place: placement }, async ({ name: wanted, folder: input, place }) => {
+  planTool("plan_rule_move", "Plan Rule Move", "Moves a security rule within its section (pre or post) of the folder. The first matching rule wins, so check with get_rules what the move overtakes.", { name: z9.string().min(1), folder, place: placement }, async ({ name: wanted, folder: input, place }) => {
     const target = (await container(input)).folder;
     if (place.rule === wanted)
       throw new Error("A rule can't be moved relative to itself.");
@@ -1795,7 +2046,7 @@ function registerWriteTools(context, plans) {
     }
     return { changes: changes.length ? changes : ["No changes from this session"], notes, approved: [] };
   };
-  planTool("plan_push", "Plan Push", "Pushes the candidate configuration to the firewalls. This is what changes live traffic. Covers only changes made by this service account, including unpushed ones from earlier sessions; changes made by people stay pending.", { folders: z8.array(z8.string()).min(1).max(10), description: z8.string().min(5).max(255).describe("Why, with the ticket number if there is one. Saved in the version history.") }, async ({ folders, description: text }) => {
+  planTool("plan_push", "Plan Push", "Pushes the candidate configuration to the firewalls. This is what changes live traffic. Covers only changes made by this service account, including unpushed ones from earlier sessions; changes made by people stay pending.", { folders: z9.array(z9.string()).min(1).max(10), description: z9.string().min(5).max(255).describe("Why, with the ticket number if there is one. Saved in the version history.") }, async ({ folders, description: text }) => {
     const targets = [...new Set(await Promise.all(folders.map(async (input) => (await container(input)).folder)))];
     await plans.settlePushes(client);
     const unpushed = plans.unpushed();
@@ -1834,7 +2085,7 @@ function registerWriteTools(context, plans) {
       }
     };
   });
-  registerTool(context, "apply_plan", "Apply Plan", "[MODIFIES CONFIG] Carries out one plan. The server shows the user the exact change and does nothing without their confirmation. Everything except a push stays in the candidate configuration and does not affect traffic.", { plan_id: z8.uuid() }, { readOnlyHint: false, destructiveHint: true, idempotentHint: false }, ({ plan_id }) => plans.apply(plan_id));
+  registerTool(context, "apply_plan", "Apply Plan", "[MODIFIES CONFIG] Carries out one plan. The server shows the user the exact change and does nothing without their confirmation. Everything except a push stays in the candidate configuration and does not affect traffic.", { plan_id: z9.uuid() }, { readOnlyHint: false, destructiveHint: true, idempotentHint: false }, ({ plan_id }) => plans.apply(plan_id));
 }
 
 // dist/write/writer.js
@@ -1844,11 +2095,12 @@ var WRITABLE = {
   service: "/config/objects/v1/services",
   "service-group": "/config/objects/v1/service-groups",
   tag: "/config/objects/v1/tags",
-  "security-rule": "/config/security/v1/security-rules"
+  "security-rule": "/config/security/v1/security-rules",
+  "nat-rule": "/config/network/v1/nat-rules"
 };
-var UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+var UUID2 = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 function itemPath(resource, id) {
-  if (!UUID.test(id))
+  if (!UUID2.test(id))
     throw new Error(`Refused invalid ${resource} id: ${id}`);
   return `${WRITABLE[resource]}/${id}`;
 }
@@ -1872,6 +2124,7 @@ var ScmWriter = class {
   async remove(resource, id) {
     await this.send("DELETE", itemPath(resource, id));
   }
+  /** Security rules only: SCM has no such call for NAT rules. */
   async moveRule(id, rulebase, placement2) {
     await this.send("POST", `${itemPath("security-rule", id)}:move`, { ...placement2, rulebase });
   }
@@ -1887,7 +2140,7 @@ var ScmWriter = class {
 };
 
 // dist/server.js
-var VERSION = "3.0.0";
+var VERSION = "3.1.0";
 function fromEnvironment() {
   const transport = new Transport();
   return {
@@ -1904,6 +2157,7 @@ function createServer({ client, region, writer } = fromEnvironment()) {
   registerSearchTools(context);
   registerLoggingTools(context);
   registerOperationsTools(context);
+  registerLiveTools(context);
   registerIncidentTools(context);
   registerPostureTools(context);
   registerWriteTools(context, new Plans(server, writer));
