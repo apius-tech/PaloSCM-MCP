@@ -14,7 +14,7 @@ client.setRequestHandler(ElicitRequestSchema, async ({ params }) => {
   return /^▶ \[\d+\/\d+, Accept = next\] /.test(params.message) ? { action: "accept", content: {} } : { action: "decline" };
 });
 await client.connect(
-  new StdioClientTransport({ command: process.execPath, args: [process.env.SMOKE_SERVER ?? "dist/index.js"], env: { ...process.env, SCM_ALLOW_WRITE: "true" } }),
+  new StdioClientTransport({ command: process.execPath, args: [process.env.SMOKE_SERVER ?? "dist/index.js"], env: process.env }),
 );
 const call = async (name, args) => {
   const { isError, content } = await client.callTool({ name, arguments: args });

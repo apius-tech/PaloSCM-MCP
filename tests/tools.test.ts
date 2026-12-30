@@ -3,6 +3,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { describe, expect, it } from "vitest";
 import type { Item, Query, ScmClient } from "../src/api/client.js";
 import { createServer } from "../src/server.js";
+import type { ScmWriter } from "../src/write/writer.js";
 import { prune } from "../src/tools/incidents.js";
 import { coversIp } from "../src/tools/search.js";
 
@@ -49,7 +50,7 @@ async function connect(region: string | undefined = "de") {
         related_impacted_objects: { generic_objects: [{ type: "device_id", name: "FW-A" }] } }],
     };
   };
-  const server = createServer({ client: { list, get, search } as unknown as ScmClient, region });
+  const server = createServer({ client: { list, get, search } as unknown as ScmClient, region, writer: {} as ScmWriter });
   const client = new Client({ name: "test", version: "1" });
   const [a, b] = InMemoryTransport.createLinkedPair();
   await Promise.all([server.connect(a), client.connect(b)]);
@@ -61,8 +62,9 @@ async function connect(region: string | undefined = "de") {
 }
 
 describe("tools", () => {
-  it("are all marked read-only", async () => {
-    const { tools } = await (await connect()).client.listTools();
+  it("are marked read-only unless they plan or make a change", async () => {
+    const all = (await (await connect()).client.listTools()).tools;
+    const tools = all.filter(({ name }) => !/^(plan_|apply_plan$)/.test(name));
     expect(tools).toHaveLength(25);
     for (const tool of tools) {
       expect(tool.annotations?.readOnlyHint, tool.name).toBe(true);

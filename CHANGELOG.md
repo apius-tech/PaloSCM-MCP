@@ -1,5 +1,9 @@
 # Changelog
 
+## 3.0.0
+
+**The service account's role alone decides what the server can do.** The write tools are always there, and `SCM_ALLOW_WRITE` ("Allow changes" in the plugin) is gone; `false` no longer has an effect. To rule out changes, use an account with the *View Only Administrator* role. You still approve every change in a dialog.
+
 ## 2.4.0
 
 New write tools `plan_service`, `plan_service_group` and `plan_tag`. Rules can only use services that exist, and a service covering almost every port is treated like `any`.

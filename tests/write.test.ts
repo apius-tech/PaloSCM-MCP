@@ -4,7 +4,6 @@ import { ElicitRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ScmClient, type Item } from "../src/api/client.js";
 import { Transport } from "../src/api/transport.js";
-import { writeEnabled } from "../src/config.js";
 import { createServer } from "../src/server.js";
 import { pushResult } from "../src/tools/operations.js";
 import { describe as describeItem } from "../src/write/diff.js";
@@ -105,17 +104,13 @@ afterEach(() => vi.unstubAllGlobals());
 
 const update = { action: "update", name: "web", folder: "HQ-FW", ip_netmask: "10.0.0.9/32" };
 
-describe("write mode", () => {
-  it("is off unless explicitly true, and then no write tool exists", async () => {
-    for (const value of [undefined, "", "1", "TRUE", "false"]) expect(writeEnabled({ SCM_ALLOW_WRITE: value })).toBe(false);
-    expect(writeEnabled({ SCM_ALLOW_WRITE: "true" })).toBe(true);
-    fakeScm();
-    const server = createServer({ client: new ScmClient(), region: "de" });
-    const client = new Client({ name: "test", version: "1" });
-    const [a, b] = InMemoryTransport.createLinkedPair();
-    await Promise.all([server.connect(a), client.connect(b)]);
-    const { tools } = await client.listTools();
-    expect(tools.filter((tool) => !tool.annotations?.readOnlyHint || /plan/.test(tool.name))).toEqual([]);
+describe("write access", () => {
+  it("leaves permissions to the service account: SCM's refusal reaches the user", async () => {
+    const { planAndApply, faults } = await connect(YES);
+    faults.push((method) => (method === "PUT" ? new Response("{}", { status: 403 }) : undefined));
+    const result = await planAndApply("plan_address", update);
+    expect(result.failed).toBe(true);
+    expect(result.text).toContain("the service account's role doesn't allow this");
   });
 
   it("marks only apply_plan as changing configuration", async () => {

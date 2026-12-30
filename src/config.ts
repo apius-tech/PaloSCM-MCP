@@ -17,9 +17,6 @@ export function loadRegion(env: NodeJS.ProcessEnv = process.env): string | undef
   return region;
 }
 
-/** Anything but an explicit "true" keeps the server read-only. */
-export const writeEnabled = (env: NodeJS.ProcessEnv = process.env): boolean => env.SCM_ALLOW_WRITE === "true";
-
 const KEYCHAIN_SERVICE = "PaloSCM-MCP";
 
 async function readSecret(command: string, args: string[]): Promise<string> {
