@@ -77,8 +77,8 @@ if [[ -n "${published:-}" ]]; then
 fi
 $publish || exit 0
 
-commit="$(git commit-tree "$(tree)" ${parent[@]+"${parent[@]}"} -m "palo-scm $version" -m "Built from $(git rev-parse HEAD)")"
+commit="$(git commit-tree "$(tree)" ${parent[@]+"${parent[@]}"} -m "apius-palo-scm $version" -m "Built from $(git rev-parse HEAD)")"
 if $dry_run; then echo "[dry-run] $version → $commit"; exit 0; fi
 git push --quiet origin "$commit:refs/heads/$branch"
-echo "Published palo-scm $version ($commit)"
+echo "Published apius-palo-scm $version ($commit)"
 release "$version" "$(git rev-parse HEAD)"

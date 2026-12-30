@@ -1,5 +1,9 @@
 # Changelog
 
+## 4.0.0
+
+**The plugin is now called `apius-palo-scm` ("Palo SCM MCP by Apius")** and its server `apius-scm`, so that nobody takes it for a product of Palo Alto Networks. Tool names change with it, e.g. in permission rules. The tools and the `SCM_*` variables stay the same.
+
 ## 3.1.2
 
 The plugin has an icon.

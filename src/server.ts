@@ -16,7 +16,7 @@ import { Plans } from "./write/plans.js";
 import { registerWriteTools } from "./write/tools.js";
 import { ScmWriter } from "./write/writer.js";
 
-export const VERSION = "3.1.2";
+export const VERSION = "4.0.0";
 
 interface Settings {
   client: ScmClient;
@@ -34,7 +34,7 @@ function fromEnvironment(): Settings {
 }
 
 export function createServer({ client, region, writer }: Settings = fromEnvironment()): McpServer {
-  const server = new McpServer({ name: "palo-scm", version: VERSION });
+  const server = new McpServer({ name: "apius-scm", version: VERSION });
   const context = { server, client, locations: new Locations(client), pending: new PendingChanges(client, region), region };
   registerSetupTools(context);
   registerConfigTools(context);
