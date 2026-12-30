@@ -19,6 +19,7 @@ if ((${#news[@]} == 0)); then echo "No change: not in the spec, upstream issue i
 
 printf '%s\n' "${news[@]}"
 if [[ "${1:-}" == --dry-run ]]; then exit 0; fi
-if gh issue view "$issue" --json state,comments --jq '.state, .comments[].body' | grep -qE "^CLOSED$|$marker"; then echo "Already reported"; exit 0; fi
+reported="$(gh issue view "$issue" --json state,comments --jq '.state, .comments[].body')"
+if grep -qE "^CLOSED$|$marker" <<<"$reported"; then echo "Already reported"; exit 0; fi
 gh issue comment "$issue" --body "$marker
 $(printf -- '- %s\n' "${news[@]}")"
