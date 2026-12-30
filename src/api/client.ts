@@ -9,12 +9,16 @@ const READ_PATH = /^(\/(v\d+\.\d+|[A-Za-z0-9_-]+))+$/;
  * Searches that the API only offers as POST. Each one is a fixed path that reads
  * data; callers pick a name and can never supply a path of their own.
  */
-const SEARCHES = { incidents: "/incidents/v1/search" } as const;
+const SEARCHES = {
+  incidents: "/incidents/v1/search",
+  // These start a show command on a firewall; the answer is read from its job.
+  routes: "/operations/v1/jobs/route-table",
+  interfaces: "/operations/v1/jobs/device-interfaces",
+} as const;
 
 /**
  * Read-only SCM client. It can send GET to any resource and POST only to the fixed
- * paths in SEARCHES. Keep it that way: every write goes through ScmWriter, which
- * exists only in write mode.
+ * paths in SEARCHES. Keep it that way: every write goes through ScmWriter.
  */
 export class ScmClient {
   constructor(private readonly transport = new Transport()) {}

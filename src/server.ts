@@ -6,6 +6,7 @@ import { Transport } from "./api/transport.js";
 import { loadRegion } from "./config.js";
 import { registerConfigTools } from "./tools/config.js";
 import { registerIncidentTools } from "./tools/incidents.js";
+import { registerLiveTools } from "./tools/live.js";
 import { registerLoggingTools } from "./tools/logging.js";
 import { registerOperationsTools } from "./tools/operations.js";
 import { registerPostureTools } from "./tools/posture.js";
@@ -15,7 +16,7 @@ import { Plans } from "./write/plans.js";
 import { registerWriteTools } from "./write/tools.js";
 import { ScmWriter } from "./write/writer.js";
 
-export const VERSION = "3.0.0";
+export const VERSION = "3.1.0";
 
 interface Settings {
   client: ScmClient;
@@ -40,6 +41,7 @@ export function createServer({ client, region, writer }: Settings = fromEnvironm
   registerSearchTools(context);
   registerLoggingTools(context);
   registerOperationsTools(context);
+  registerLiveTools(context);
   registerIncidentTools(context);
   registerPostureTools(context);
   registerWriteTools(context, new Plans(server, writer));

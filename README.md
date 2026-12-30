@@ -72,6 +72,7 @@ Then run `/plugin configure palo-scm@apius-palo-scm` in Claude Code.
 | `get_device_settings` | management, DNS/NTP, sessions, updates |
 | `get_identity` | authentication, server profiles, certificates |
 | `find_object` | an object by name or IP, with the groups and rules that use it |
+| `get_live_state` | current routes and interface state from the firewall itself (needs a role above View Only) |
 | `get_logging`, `get_sls_forwarding` | where logs go from the firewalls and from Strata Logging Service |
 | `summarize_incidents`, `list_incidents`, `get_incident` | SCM incidents with remediation |
 | `get_zero_hit_rules` | rules without hits (Config Cleanup) |
@@ -86,13 +87,13 @@ With a service account whose role allows changes. SCM refuses them for any other
 
 | Tool | Does |
 |---|---|
-| `plan_address`, `plan_address_group`, `plan_service`, `plan_service_group`, `plan_tag`, `plan_security_rule`, `plan_rule_move` | prepares a change and shows the difference; changes nothing |
+| `plan_address`, `plan_address_group`, `plan_service`, `plan_service_group`, `plan_tag`, `plan_security_rule`, `plan_nat_rule`, `plan_rule_move` | prepares a change and shows the difference; changes nothing |
 | `plan_push` | prepares a push to the firewalls, limited to this service account's own changes |
 | `apply_plan` | carries out one plan after you approve it |
 
 - **Approval comes from a person.** The server asks through [MCP elicitation](https://modelcontextprotocol.io/specification/2025-06-18/client/elicitation) and shows the exact change, the firewalls it reaches and warnings, for example about very broad rules. A client without elicitation can't change anything. An automation that you set up to answer such dialogs bypasses this protection.
 - **What you approve is what runs.** A plan works once, expires after 30 minutes, and is refused if the item changed in the meantime.
-- **Small scope.** Only addresses, static address groups, services, service groups, tags and security rules can be changed. Changes stay in the candidate until a separately approved push.
+- **Small scope.** Only addresses, static address groups, services, service groups, tags, security rules and NAT rules can be changed. Changes stay in the candidate until a separately approved push.
 - **The role is the final safeguard.** The server has no switch of its own for read-only use; to rule out changes, use an account whose only role is *View Only Administrator*. Roles add up.
 
 ## Privacy

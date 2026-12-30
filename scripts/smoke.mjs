@@ -30,6 +30,8 @@ let failures = 0;
 const report = (r) => {
   // PAN-OS encrypted secrets start with "-AQ==".
   if (!r.failed && r.text.includes("-AQ==")) { r.failed = true; r.text = "unmasked secret in output"; }
+  // A View Only account may not ask firewalls for their live state.
+  if (r.name === "get_live_state" && r.failed && r.text.includes("HTTP 403")) return console.log(`skip ${r.name}: not allowed for this account`);
   if (r.failed) failures++;
   const total = /"total":(\d+)/.exec(r.text)?.[1];
   console.log(`${r.failed ? "FAIL" : "ok  "} ${r.name} ${r.args.type ?? r.args.rulebase ?? ""} total=${total ?? "-"} ${r.text.length}B ${r.ms}ms${r.failed ? ` ${r.text.slice(0, 200)}` : ""}`);

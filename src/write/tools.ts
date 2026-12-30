@@ -18,6 +18,7 @@ const PATHS: Record<Resource, string> = {
   "service-group": OBJECTS["service-groups"],
   tag: OBJECTS.tags,
   "security-rule": RULEBASES.security,
+  "nat-rule": RULEBASES.nat,
 };
 const LABELS: Record<Resource, string> = {
   address: "address",
@@ -26,7 +27,10 @@ const LABELS: Record<Resource, string> = {
   "service-group": "service group",
   tag: "tag",
   "security-rule": "security rule",
+  "nat-rule": "NAT rule",
 };
+const RULEBASE: Partial<Record<Resource, "security" | "nat">> = { "security-rule": "security", "nat-rule": "nat" };
+const isRule = (resource: Resource) => resource in RULEBASE;
 /** Object types that can carry a tag, with the word shown to the user. */
 const TAGGED = { addresses: "address", "address-groups": "address group", services: "service", "service-groups": "service group", "dynamic-user-groups": "dynamic user group" } as const;
 // Tag colours the API accepts.
@@ -75,6 +79,24 @@ const placement = z
 const isLiteral = (value: string) => parseAddress(value) !== undefined;
 const defined = (item: Item): Item => Object.fromEntries(Object.entries(item).filter(([, value]) => value !== undefined));
 
+interface SourceTranslation {
+  type: "interface" | "shared" | "pool" | "static";
+  interface?: string;
+  addresses?: string[];
+  bidirectional?: boolean;
+}
+/** The API's form of a source translation. */
+function sourceTranslation({ type, interface: name, addresses, bidirectional }: SourceTranslation): Item {
+  if ((type === "interface") !== (name !== undefined)) throw new Error("`interface` goes with type interface, and only with it.");
+  if (type !== "interface" && !addresses) throw new Error(`Type ${type} needs addresses.`);
+  if ((type === "interface" || type === "static") && addresses && addresses.length > 1) throw new Error(`Type ${type} takes only one address.`);
+  if (type !== "static" && bidirectional !== undefined) throw new Error("Only a static translation can be bidirectional.");
+  if (type === "interface") return { dynamic_ip_and_port: { interface_address: defined({ interface: name, ip: addresses?.[0] }) } };
+  if (type === "shared") return { dynamic_ip_and_port: { translated_address: addresses } };
+  if (type === "pool") return { dynamic_ip: { translated_address: addresses } };
+  return { static_ip: defined({ translated_address: addresses?.[0], bi_directional: bidirectional ? "yes" : undefined }) };
+}
+
 export function registerWriteTools(context: Context, plans: Plans): void {
   const { client, locations, pending } = context;
 
@@ -104,8 +126,10 @@ export function registerWriteTools(context: Context, plans: Plans): void {
     const firewalls = await locations.firewallsUnder(target);
     return firewalls.length ? `Firewalls: ${firewalls.join(", ")}` : `No firewalls in ${target}`;
   };
-  const listAll = (resource: Resource, query: Item) =>
-    resource === "security-rule" ? fetchRules(client, "security", query as never) : client.list(PATHS[resource], query as never);
+  const listAll = (resource: Resource, query: Item) => {
+    const rulebase = RULEBASE[resource];
+    return rulebase ? fetchRules(client, rulebase, query as never) : client.list(PATHS[resource], query as never);
+  };
 
   /** The item defined in this very folder; inherited ones have to be changed where they live. */
   const own = async (resource: Resource, wanted: string, target: string): Promise<{ item: Item; position?: string }> => {
@@ -235,7 +259,7 @@ export function registerWriteTools(context: Context, plans: Plans): void {
     const id = String(item.id);
     if (verb === "delete") {
       let leaves: string[] = [];
-      if (resource !== "security-rule") {
+      if (!isRule(resource)) {
         const { holders, rules, warnings } = await usage(resource, wanted, target, tagsOf(item));
         leaves = warnings;
         const users = [...holders, ...rules];
@@ -261,7 +285,7 @@ export function registerWriteTools(context: Context, plans: Plans): void {
     if (!changes.length) throw new Error("This update would change nothing.");
     const title = `Update ${label} ${JSON.stringify(wanted)} in ${target}`;
     let joins: string[] = [];
-    if (resource !== "security-rule") {
+    if (!isRule(resource)) {
       const { rules, warnings } = await usage(resource, wanted, target, [...tagsOf(item), ...tagsOf(body)]);
       joins = warnings;
       const none = warnings.length ? "No direct use in rules" : "Not used by any rule";
@@ -451,6 +475,14 @@ export function registerWriteTools(context: Context, plans: Plans): void {
     async ({ action: verb, name: wanted, folder: input, ...fields }) => draft("tag", verb, wanted, (await container(input)).folder, defined(fields)),
   );
 
+  const requireZones = async (values: string[], target: string) => {
+    const zones = values.filter((zone) => zone !== "any");
+    if (!zones.length) return;
+    const known = new Set((await client.list(NETWORK.zones, { folder: target })).map((zone) => zone.name));
+    const unknown = zones.filter((zone) => !known.has(zone));
+    if (unknown.length) throw new Error(`Unknown zones in ${target}: ${unknown.join(", ")}.`);
+  };
+
   const ruleWarnings = async (rule: Item, target: string): Promise<string[]> => {
     const has = (key: string) => Array.isArray(rule[key]) && (rule[key] as unknown[]).includes("any");
     const [source, destination, service] = await Promise.all([
@@ -511,12 +543,7 @@ export function registerWriteTools(context: Context, plans: Plans): void {
       if (verb !== "delete") {
         await requireAddresses([...(rest.source ?? []), ...(rest.destination ?? [])], target);
         await requireServices(rest.service ?? [], target);
-        const zones = [...(rest.from ?? []), ...(rest.to ?? [])].filter((zone) => zone !== "any");
-        if (zones.length) {
-          const known = new Set((await client.list(NETWORK.zones, { folder: target })).map((zone) => zone.name));
-          const unknown = zones.filter((zone) => !known.has(zone));
-          if (unknown.length) throw new Error(`Unknown zones in ${target}: ${unknown.join(", ")}.`);
-        }
+        await requireZones([...(rest.from ?? []), ...(rest.to ?? [])], target);
       }
       if (verb !== "create") return draft("security-rule", verb, wanted, target, fields, { warnings: ruleWarnings });
 
@@ -526,6 +553,88 @@ export function registerWriteTools(context: Context, plans: Plans): void {
         warnings: ruleWarnings,
         position,
         place: place && (await resolvePlacement(place, target, position)),
+      });
+    },
+  );
+
+  planTool(
+    "plan_nat_rule",
+    "Plan NAT Rule Change",
+    "Creates, updates or deletes a NAT rule. Zones and addresses are those of the original packet. A new rule needs from, to, source and destination; it goes to the bottom of its section, behind broader rules, and only a person can move it, in the SCM panel. NAT alone allows no traffic: that takes a security rule.",
+    {
+      action,
+      name,
+      folder,
+      from: names.optional(),
+      to: z.string().min(1).optional().describe("Destination zone, before translation"),
+      to_interface: z.string().min(1).optional(),
+      source: names.optional(),
+      destination: names.optional(),
+      service: z.string().min(1).optional().describe('One service or service group; "any" for a new rule by default'),
+      source_translation: z
+        .union([
+          z.literal("none"),
+          z.object({
+            type: z.enum(["interface", "shared", "pool", "static"]).describe("interface: address of an interface; shared: many hosts behind these addresses (ports change); pool: one address per host; static: fixed 1:1"),
+            interface: z.string().min(1).optional().describe("Only for type interface"),
+            addresses: names.optional().describe("New source addresses. For interface: at most one, when it has several"),
+            bidirectional: z.boolean().optional().describe("Only for static: also translate incoming traffic"),
+          }),
+        ])
+        .optional(),
+      destination_translation: z
+        .union([z.literal("none"), z.object({ address: z.string().min(1), port: z.number().int().min(1).max(65535).optional() })])
+        .optional(),
+      disabled: z.boolean().optional(),
+      description,
+      tag: tags,
+      position: z.enum(["pre", "post"]).default("pre").describe("Section for a new rule"),
+    },
+    async ({ action: verb, name: wanted, folder: input, to, source_translation, destination_translation, position, description: text, ...rest }) => {
+      const target = (await container(input)).folder;
+      const fields = defined({
+        ...rest,
+        to: to === undefined ? undefined : [to],
+        description: text,
+        source_translation: source_translation === "none" || !source_translation ? undefined : sourceTranslation(source_translation),
+        destination_translation:
+          destination_translation === "none" || !destination_translation
+            ? undefined
+            : defined({ translated_address: destination_translation.address, translated_port: destination_translation.port }),
+      });
+      if (verb !== "delete") {
+        const translated = [
+          ...(typeof source_translation === "object" ? (source_translation.addresses ?? []) : []),
+          ...(typeof destination_translation === "object" ? [destination_translation.address] : []),
+        ];
+        if (translated.includes("any")) throw new Error('Traffic can\'t be translated to "any".');
+        await requireAddresses([...(rest.source ?? []), ...(rest.destination ?? []), ...translated], target);
+        if (rest.service === "application-default") throw new Error('A NAT rule needs a service or "any", not "application-default".');
+        await requireServices(rest.service ? [rest.service] : [], target);
+        await requireZones([...(rest.from ?? []), ...(to ? [to] : [])], target);
+      }
+      const warnings = async (rule: Item): Promise<string[]> => {
+        const isStatic = (rule.source_translation as { static_ip?: { bi_directional?: unknown } } | undefined)?.static_ip;
+        const redirects = rule.destination_translation ?? rule.dynamic_destination_translation;
+        return [
+          ...(!rule.source_translation && !redirects ? ["No translation: matching traffic is excluded from NAT"] : []),
+          ...(isStatic?.bi_directional === "yes" ? ["Also translates incoming traffic, from any zone"] : []),
+          ...(redirects && (await openAddresses(rule.destination, target)).open ? ["Redirects traffic to (almost) every address"] : []),
+          ...(verb === "create" ? ["Goes last. If a broader rule is above it, move it in SCM"] : []),
+        ];
+      };
+      // Whichever translation is given, or "none", takes the place of the old one of any type.
+      const replaces = [
+        ...(source_translation ? ["source_translation"] : []),
+        ...(destination_translation ? ["destination_translation", "dynamic_destination_translation"] : []),
+      ];
+      if (verb !== "create") return draft("nat-rule", verb, wanted, target, fields, { warnings, replaces });
+
+      const missing = ["from", "to", "source", "destination"].filter((key) => fields[key] === undefined);
+      if (missing.length) throw new Error(`A new rule needs: ${missing.join(", ")}.`);
+      return draft("nat-rule", verb, wanted, target, { service: "any", nat_type: "ipv4", ...fields }, {
+        warnings,
+        position,
       });
     },
   );

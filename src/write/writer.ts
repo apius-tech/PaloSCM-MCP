@@ -9,6 +9,7 @@ const WRITABLE = {
   "service-group": "/config/objects/v1/service-groups",
   tag: "/config/objects/v1/tags",
   "security-rule": "/config/security/v1/security-rules",
+  "nat-rule": "/config/network/v1/nat-rules",
 } as const;
 export type Resource = keyof typeof WRITABLE;
 
@@ -47,6 +48,7 @@ export class ScmWriter {
     await this.send("DELETE", itemPath(resource, id));
   }
 
+  /** Security rules only: SCM has no such call for NAT rules. */
   async moveRule(id: string, rulebase: string, placement: Placement): Promise<void> {
     await this.send("POST", `${itemPath("security-rule", id)}:move`, { ...placement, rulebase });
   }

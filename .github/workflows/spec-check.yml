@@ -24,3 +24,18 @@ jobs:
       - run: node scripts/check-specs.mjs
         env:
           GH_TOKEN: ${{ github.token }}
+
+  # Reports on issue #8 when NAT rules can be moved. The only job here that may write, and only issues.
+  nat-move:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: scripts/watch-nat-move.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

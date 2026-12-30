@@ -26,6 +26,11 @@ const LABELS: Record<string, string> = {
   negate_destination: "Everything except the destination",
   application: "Application",
   service: "Service",
+  to_interface: "To interface",
+  source_translation: "New source",
+  destination_translation: "New destination",
+  dynamic_destination_translation: "New destination",
+  nat_type: "NAT type",
   category: "URL category",
   disabled: "Disabled",
   profile_setting: "Security profile",
@@ -48,6 +53,33 @@ const isTyped = (value: unknown): value is Typed => typeof value === "object" &&
 
 type View = Map<string, unknown>;
 
+/** Whether `item` has no fields besides `keys`, so that showing these hides nothing. */
+const only = (item: Item, ...keys: string[]) => Object.keys(item).every((key) => keys.includes(key));
+
+/** A NAT translation in plain words. Shapes without a plain form are returned as they are. */
+function translation(key: string, value: unknown): unknown {
+  if (value === null || typeof value !== "object") return value;
+  const [[type, content] = [], ...rest] = Object.entries(value);
+  if (key === "destination_translation") {
+    const { translated_address: address, translated_port: port } = value as Item;
+    if (!address || !only(value as Item, "translated_address", "translated_port")) return value;
+    return port === undefined ? address : { kind: "", value: [address, { kind: "port ", value: port } satisfies Typed] };
+  }
+  if (key !== "source_translation" || rest.length || content === null || typeof content !== "object") return value;
+  const { translated_address: address, interface_address, bi_directional } = content as Item;
+  if (type === "dynamic_ip_and_port" && interface_address && only(content, "interface_address")) {
+    const { interface: name, ip } = interface_address as Item;
+    if (name && only(interface_address as Item, "interface", "ip")) return { kind: "address of interface ", value: ip === undefined ? name : [name, ip] };
+  }
+  if (!address) return value;
+  if (type === "dynamic_ip_and_port" && only(content, "translated_address")) return { kind: "shared address ", value: address };
+  if (type === "dynamic_ip" && only(content, "translated_address")) return { kind: "one address each from ", value: address };
+  if (type === "static_ip" && only(content, "translated_address", "bi_directional") && ["yes", "no", undefined].includes(bi_directional as string)) {
+    return { kind: bi_directional === "yes" ? "fixed, both directions: " : "fixed: ", value: address };
+  }
+  return value;
+}
+
 function view(item: Item): View {
   const entries = Object.entries(item)
     .filter(([key, value]) => !HIDDEN.has(key) && value !== undefined)
@@ -63,6 +95,7 @@ function view(item: Item): View {
     })
     .map(([key, value]): [string, unknown] => {
       if (key in ADDRESS_KINDS) return [LABELS[key], { kind: ADDRESS_KINDS[key], value } satisfies Typed];
+      if (key.endsWith("translation")) return [LABELS[key] ?? key, translation(key, value)];
       const group = (value as { group?: unknown } | null)?.group;
       return [LABELS[key] ?? key, key === "profile_setting" && Array.isArray(group) ? group : value];
     });

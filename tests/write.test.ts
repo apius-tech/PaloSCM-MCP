@@ -16,6 +16,7 @@ const uuid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0
 const ADDRESSES = "/config/objects/v1/addresses";
 const GROUPS = "/config/objects/v1/address-groups";
 const RULES = "/config/security/v1/security-rules";
+const NAT = "/config/network/v1/nat-rules";
 
 function fakeScm() {
   const rule = (n: number, name: string, extra: Item = {}): Item => ({
@@ -320,6 +321,95 @@ describe("rules", () => {
     const { id: _id, ...before } = db[RULES][0];
     await planAndApply("plan_security_rule", { action: "update", name: "r1", folder: "HQ-FW", disabled: true });
     expect(writes[0].body).toEqual({ ...before, disabled: true });
+  });
+});
+
+describe("NAT rules", () => {
+  const folder = "HQ-FW";
+  const old = {
+    id: uuid(20), name: "out", folder, from: ["LAN"], to: ["WAN"], source: ["any"], destination: ["any"], service: "any", nat_type: "ipv4",
+    source_translation: { dynamic_ip_and_port: { interface_address: { interface: "ae1", ip: "192.0.2.1" } } },
+  }; // prettier-ignore
+  const publish = {
+    action: "create", name: "publish", folder, from: ["WAN"], to: "WAN", source: ["any"], destination: ["192.0.2.5"],
+    destination_translation: { address: "web", port: 8443 },
+  }; // prettier-ignore
+  const start = async (answer?: Answer) => {
+    const session = await connect(answer);
+    session.db[NAT] = [structuredClone(old)];
+    return session;
+  };
+
+  it("creates a rule and says plainly what it does", async () => {
+    const { planAndApply, prompts, writes } = await start(YES);
+    await planAndApply("plan_nat_rule", publish);
+    const { destination_translation, to, action: _action, ...same } = publish;
+    expect(writes[0]).toEqual({
+      method: "POST", path: NAT, query: "?position=pre",
+      body: { ...same, to: [to], service: "any", nat_type: "ipv4", destination_translation: { translated_address: "web", translated_port: 8443 } },
+    }); // prettier-ignore
+    expect(writes).toHaveLength(1);
+    expect(prompts.join(" ")).toContain("New destination: web, port 8443");
+    expect(prompts.join(" ")).toContain("Goes last");
+  });
+
+  it("replaces one translation and keeps the rest of the rule", async () => {
+    const { planAndApply, writes, prompts } = await start(YES);
+    await planAndApply("plan_nat_rule", { action: "update", name: "out", folder, source_translation: { type: "static", addresses: ["192.0.2.9"], bidirectional: true } });
+    const { id: _id, ...kept } = old;
+    expect(writes[0].body).toEqual({ ...kept, source_translation: { static_ip: { translated_address: "192.0.2.9", bi_directional: "yes" } } });
+    const shown = prompts.join(" ").replace(/[\s↳]+/g, " ");
+    expect(shown).toContain("address of interface ae1, 192.0.2.1");
+    expect(shown).toContain("fixed, both directions: 192.0.2.9");
+    expect(shown).toContain("Also translates incoming traffic");
+  });
+
+  it("removes a translation only when told to, and warns", async () => {
+    const { call, planAndApply, writes } = await start(YES);
+    const plan = (await call("plan_nat_rule", { action: "update", name: "out", folder, source_translation: "none" })).json;
+    expect(plan.warnings[0]).toContain("excluded from NAT");
+    await planAndApply("plan_nat_rule", { action: "update", name: "out", folder, disabled: true });
+    expect(writes[0].body).toMatchObject({ disabled: true, source_translation: old.source_translation });
+  });
+
+  it("refuses unknown names and translations that make no sense", async () => {
+    const { call } = await start(YES);
+    const update = { action: "update", name: "out", folder };
+    const refused: Array<[Record<string, unknown>, string]> = [
+      [{ destination_translation: { address: "nope" } }, "nope"],
+      [{ destination_translation: { address: "any" } }, "any"],
+      [{ to: "LAMN" }, "LAMN"],
+      [{ service: "application-default" }, "application-default"],
+      [{ source_translation: { type: "static" } }, "needs addresses"],
+      [{ source_translation: { type: "static", addresses: ["192.0.2.1", "192.0.2.2"] } }, "only one address"],
+      [{ source_translation: { type: "shared", addresses: ["192.0.2.1"], bidirectional: true } }, "bidirectional"],
+      [{ source_translation: { type: "shared", addresses: ["192.0.2.1"], interface: "ae1" } }, "interface"],
+    ];
+    for (const [change, reason] of refused) {
+      const result = await call("plan_nat_rule", { ...update, ...change });
+      expect(result.failed, reason).toBe(true);
+      expect(result.text).toContain(reason);
+    }
+  });
+
+  it("warns that a new rule goes last or redirects everything", async () => {
+    const { call } = await start(YES);
+    const { warnings } = (await call("plan_nat_rule", { ...publish, destination: ["any"] })).json;
+    expect(warnings).toEqual([expect.stringContaining("every address"), expect.stringContaining("Goes last")]);
+  });
+
+  it("deletes a NAT rule, not a security rule of the same name", async () => {
+    const { planAndApply, writes, db } = await start(YES);
+    db[NAT].push({ ...old, id: uuid(21), name: "r1" });
+    await planAndApply("plan_nat_rule", { action: "delete", name: "r1", folder });
+    expect(writes.map(({ method, path }) => `${method} ${path}`)).toEqual([`DELETE ${NAT}/${uuid(21)}`]);
+  });
+
+  it("shows unusual translations in full", () => {
+    const shown = describeItem({ source_translation: { dynamic_ip: { translated_address: ["a"], fallback: { interface_address: { interface: "ae9" } } } } });
+    expect(shown[0]).toContain("fallback");
+    expect(shown[0]).toContain("ae9");
+    expect(describeItem({ destination_translation: { translated_address: "a", dns_rewrite: { direction: "reverse" } } })[0]).toContain("reverse");
   });
 });
 
