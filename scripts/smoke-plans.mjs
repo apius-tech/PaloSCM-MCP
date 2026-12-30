@@ -46,6 +46,16 @@ await plan("plan_service", { action: "create", name: "mcp-smoke-service", protoc
 await plan("plan_service_group", { action: "create", name: "mcp-smoke-services", members: ["service-http", "service-https"] });
 await plan("plan_tag", { action: "create", name: "mcp-smoke-tag", color: "Olive", comments: "never created" });
 await plan("plan_rule_move", { name: rules[1].name, place: { where: "after", rule: rules[2].name } });
+const [nat, other] = (await own("get_rules", { rulebase: "nat", position: "pre" })).filter((rule) => rule.from);
+if (other) {
+  await plan("plan_nat_rule", {
+    action: "create", name: "mcp-smoke-nat", from: nat.from, to: nat.to[0], source: ["any"], destination: ["192.0.2.1"],
+    destination_translation: { address: "192.0.2.2", port: 443 }, place: { where: "before", rule: nat.name },
+  });
+  await plan("plan_nat_rule", { action: "update", name: nat.name, source_translation: { type: "static", addresses: ["192.0.2.1"], bidirectional: true } });
+  await plan("plan_nat_rule", { action: "delete", name: nat.name });
+  await plan("plan_rule_move", { name: nat.name, rulebase: "nat", place: { where: "after", rule: other.name } });
+}
 await plan("plan_push", { folders: [folder], description: "smoke test, never confirmed" });
 console.log(`\n${failures} failures`);
 await client.close();

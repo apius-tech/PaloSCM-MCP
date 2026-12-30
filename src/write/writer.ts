@@ -9,8 +9,10 @@ const WRITABLE = {
   "service-group": "/config/objects/v1/service-groups",
   tag: "/config/objects/v1/tags",
   "security-rule": "/config/security/v1/security-rules",
+  "nat-rule": "/config/network/v1/nat-rules",
 } as const;
 export type Resource = keyof typeof WRITABLE;
+export type RuleResource = Extract<Resource, `${string}-rule`>;
 
 export interface Placement {
   destination: "top" | "bottom" | "before" | "after";
@@ -47,8 +49,8 @@ export class ScmWriter {
     await this.send("DELETE", itemPath(resource, id));
   }
 
-  async moveRule(id: string, rulebase: string, placement: Placement): Promise<void> {
-    await this.send("POST", `${itemPath("security-rule", id)}:move`, { ...placement, rulebase });
+  async moveRule(resource: RuleResource, id: string, rulebase: string, placement: Placement): Promise<void> {
+    await this.send("POST", `${itemPath(resource, id)}:move`, { ...placement, rulebase });
   }
 
   /** The service account, whose changes a push covers. */
