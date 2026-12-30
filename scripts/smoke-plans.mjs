@@ -42,6 +42,9 @@ await plan("plan_security_rule", {
   action: "create", name: "mcp-smoke-rule", from: rules[0].from, to: rules[0].to, source: ["192.0.2.1"], destination: ["any"],
   application: ["any"], service: ["any"], rule_action: "allow", place: { where: "before", rule: rules[1].name },
 });
+await plan("plan_service", { action: "create", name: "mcp-smoke-service", protocol: "tcp", port: "1-65535" });
+await plan("plan_service_group", { action: "create", name: "mcp-smoke-services", members: ["service-http", "service-https"] });
+await plan("plan_tag", { action: "create", name: "mcp-smoke-tag", color: "Olive", comments: "never created" });
 await plan("plan_rule_move", { name: rules[1].name, place: { where: "after", rule: rules[2].name } });
 await plan("plan_push", { folders: [folder], description: "smoke test, never confirmed" });
 console.log(`\n${failures} failures`);

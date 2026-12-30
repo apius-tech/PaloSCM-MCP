@@ -10,6 +10,7 @@ import { pushResult } from "../src/tools/operations.js";
 import { describe as describeItem } from "../src/write/diff.js";
 import { confirmationPages } from "../src/write/plans.js";
 import { isHuge, parseAddress } from "../src/api/ip.js";
+import { countPorts } from "../src/api/ports.js";
 import { ScmWriter } from "../src/write/writer.js";
 
 const uuid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
@@ -49,7 +50,10 @@ function fakeScm() {
     const body = init.body ? (JSON.parse(String(init.body)) as Item) : undefined;
     const [, base, id] = /^(.*?)(?:\/([0-9a-f-]{36}))?$/.exec(url.pathname)!;
     const fault = () => faults.map((check) => check(String(init.method), url.pathname)).find(Boolean);
-    if (init.method === "GET" && fault()) return fault()!;
+    if (init.method === "GET") {
+      const broken = fault();
+      if (broken) return broken;
+    }
     if (init.method !== "GET") {
       writes.push({ method: String(init.method), path: url.pathname, body, query: url.search });
       if (init.method === "POST" && db[base]) {
@@ -527,6 +531,148 @@ describe("push result", () => {
     expect((await call("get_push_result", { job_id: "8" })).text).toContain("main job: 7");
     expect((await call("get_push_result", { job_id: "99" })).text).toContain("No push job 99");
   });
+});
+
+describe("services and tags", () => {
+  const SERVICES = "/config/objects/v1/services";
+  const SERVICE_GROUPS = "/config/objects/v1/service-groups";
+  const TAGS = "/config/objects/v1/tags";
+  const at = { folder: "HQ-FW" };
+
+  async function withServices() {
+    const setup = await connect(YES);
+    Object.assign(setup.db, {
+      [SERVICES]: [
+        { id: uuid(40), name: "tcp-1", ...at, protocol: { tcp: { port: "1", source_port: "5", override: { timeout: 60 } } } },
+        { id: uuid(41), name: "web", ...at, protocol: { tcp: { port: "80" } } },
+        { id: uuid(42), name: "all-tcp", ...at, protocol: { tcp: { port: "1-65535" } } },
+      ],
+      [SERVICE_GROUPS]: [{ id: uuid(43), name: "mail", ...at, members: ["tcp-1"] }],
+      [TAGS]: [{ id: uuid(44), name: "prod", ...at, color: "Red" }],
+    });
+    setup.db[RULES][0].service = ["mail"];
+    return setup;
+  }
+
+  it("creates a service and shows its port plainly", async () => {
+    const { call, planAndApply, writes } = await withServices();
+    const service = { action: "create", name: "tcp-8443", ...at, protocol: "tcp", port: "8443,9000-9010" };
+    expect((await call("plan_service", service)).json.changes).toEqual(["Port: tcp 8443,9000-9010"]);
+    await planAndApply("plan_service", service);
+    expect(writes[0]).toMatchObject({ method: "POST", path: SERVICES, body: { name: "tcp-8443", ...at, protocol: { tcp: { port: "8443,9000-9010" } } } });
+  });
+
+  it("keeps the rest of a service when one port changes, and names the rules behind its groups", async () => {
+    const { planAndApply, call, writes } = await withServices();
+    const plan = (await call("plan_service", { action: "update", name: "tcp-1", ...at, port: "2" })).json;
+    expect(plan.changes).toEqual(["Port: tcp 1 → tcp 2"]);
+    expect(plan.impact.join()).toContain("Used by 1 rules: security rule r1");
+    await planAndApply("plan_service", { action: "update", name: "tcp-1", ...at, port: "2" });
+    expect(writes[0].body?.protocol).toEqual({ tcp: { port: "2", source_port: "5", override: { timeout: 60 } } });
+    const udp = (await call("plan_service", { action: "update", name: "tcp-1", ...at, protocol: "udp" })).json.changes;
+    expect(udp).toEqual(["Port: tcp 2 → udp 2", 'Timeouts: {"timeout":60} → none']);
+  });
+
+  it("does not confuse a service with an address of the same name", async () => {
+    const { call } = await withServices();
+    // The rules use the address "web", not the service "web".
+    expect((await call("plan_service", { action: "delete", name: "web", ...at })).failed).toBe(false);
+    expect((await call("plan_address", { action: "delete", name: "web", ...at })).text).toContain("still used");
+  });
+
+  it("warns about a service that opens every port, also inside a rule", async () => {
+    const { call } = await withServices();
+    expect((await call("plan_service", { action: "update", name: "web", ...at, port: "0-65535" })).json.warnings.join()).toContain("every port");
+    expect((await call("plan_service_group", { action: "update", name: "mail", ...at, add_members: ["all-tcp"] })).json.warnings.join()).toContain("every port");
+    const rule = { action: "update", name: "r1", ...at, source: ["any"], destination: ["any"], service: ["all-tcp"] };
+    expect((await call("plan_security_rule", rule)).json.warnings.join()).toContain("source, destination, service");
+  });
+
+  it("edits group members and creates tags", async () => {
+    const { planAndApply, writes } = await withServices();
+    await planAndApply("plan_service_group", { action: "update", name: "mail", ...at, add_members: ["web"] });
+    await planAndApply("plan_tag", { action: "create", name: "lab", ...at, color: "Light Green", comments: "x" });
+    expect(writes.map(({ path, body }) => [path, body?.members ?? body?.color])).toEqual([
+      [`${SERVICE_GROUPS}/${uuid(43)}`, ["tcp-1", "web"]],
+      [TAGS, "Light Green"],
+    ]);
+  });
+
+  it("refuses to delete a tag in use, by an object or by a dynamic group's filter", async () => {
+    const { call, db } = await withServices();
+    const remove = { action: "delete", name: "prod", ...at };
+    expect((await call("plan_tag", remove)).failed).toBe(false);
+    db[ADDRESSES][1] = { ...db[ADDRESSES][1], tag: ["prod"] };
+    expect((await call("plan_tag", remove)).text).toContain("still used by: address spare");
+    db[ADDRESSES][1] = { ...db[ADDRESSES][1], tag: [] };
+    db[GROUPS].push({ id: uuid(45), name: "dyn", ...at, dynamic: { filter: "'prod'" } });
+    expect((await call("plan_tag", remove)).text).toContain("address group dyn");
+    db[GROUPS].pop();
+    db[RULES][1].tag = ["prod"];
+    expect((await call("plan_tag", remove)).text).toContain("security rule r2");
+  });
+
+  it.each([
+    ["plan_service", { name: "tcp-1", source_port: "6" }, SERVICES, 0, { protocol: { tcp: { port: "9", source_port: "5" } } }],
+    ["plan_service_group", { name: "mail", add_members: ["web"] }, SERVICE_GROUPS, 0, { members: ["tcp-1", "all-tcp"] }],
+    ["plan_address_group", { name: "servers", add_members: ["spare"] }, GROUPS, 0, { static: ["web", "shared"] }],
+  ])("%s never undoes an edit made while it was planning", async (tool, args, path, index, edit) => {
+    const { call, db, faults, writes } = await withServices();
+    // Someone else changes the item right after the plan has read it for the first time.
+    faults.push((method, requested) => {
+      const item = db[path][index];
+      if (method === "GET" && requested === `${path}/${item.id}`) {
+        faults.length = 0;
+        const before = new Response(JSON.stringify(item));
+        db[path][index] = { ...item, ...edit };
+        return before;
+      }
+      return undefined;
+    });
+    const { plan_id } = (await call(tool, { action: "update", ...at, ...args })).json;
+    expect((await call("apply_plan", { plan_id })).text).toContain("changed in SCM after the plan");
+    expect(writes).toEqual([]);
+  });
+
+  it("finds the only use of an object in any kind of rule", async () => {
+    const { call, db } = await withServices();
+    db["/config/identity/v1/authentication-rules"] = [{ id: uuid(46), name: "auth", ...at, service: ["all-tcp"], tag: ["prod"], source: ["spare"] }];
+    for (const [tool, name] of [["plan_service", "all-tcp"], ["plan_tag", "prod"], ["plan_address", "spare"]]) {
+      expect((await call(tool, { action: "delete", name, ...at })).text).toContain("authentication rule auth");
+    }
+  });
+
+  it("compares whole tag names and knows dynamic user groups", async () => {
+    const { call, db } = await withServices();
+    const remove = { action: "delete", name: "prod", ...at };
+    db[GROUPS].push({ id: uuid(47), name: "dyn", ...at, dynamic: { filter: "'prod-stage' or 'not prod'" } });
+    expect((await call("plan_tag", remove)).failed).toBe(false);
+    db["/config/objects/v1/dynamic-user-groups"] = [{ id: uuid(48), name: "staff", ...at, filter: "(prod or 'x')" }];
+    expect((await call("plan_tag", remove)).text).toContain("dynamic user group staff");
+  });
+
+  it.each([
+    ["a bad port", "plan_service", { action: "create", name: "x", protocol: "tcp", port: "99999" }, "not a valid list of ports"],
+    ["a reversed range", "plan_service", { action: "update", name: "web", port: "90-80" }, "not a valid list of ports"],
+    ["a service without a port", "plan_service", { action: "create", name: "x", protocol: "tcp" }, "needs protocol and port"],
+    ["deleting a used service", "plan_service", { action: "delete", name: "tcp-1" }, "still used by: group mail, security rule r1"],
+    ["an unknown member", "plan_service_group", { action: "update", name: "mail", add_members: ["nope"] }, "nope"],
+    ["any as a member", "plan_service_group", { action: "create", name: "x", members: ["any"] }, "can't be group members"],
+    ["a group inside itself", "plan_service_group", { action: "update", name: "mail", add_members: ["mail"] }, "contain itself"],
+    ["an unknown service in a rule", "plan_security_rule", { action: "update", name: "r1", service: ["nope"] }, "Services not defined"],
+    ["an unknown colour", "plan_tag", { action: "create", name: "x", color: "Pinkish" }, "color"],
+  ])("rejects %s", async (_, tool, args, message) => {
+    const { call, writes } = await withServices();
+    const result = await call(tool, { ...at, ...args });
+    expect(result.failed).toBe(true);
+    expect(result.text).toContain(message);
+    expect(writes).toEqual([]);
+  });
+
+  it.each([["443", 1], ["80,8000-8001", 3], ["1-20000,10001-30000,5", 30000], ["0-65535", 65536], ["", undefined], ["80,", undefined], ["80 ", undefined], ["1-2-3", undefined], ["65536", undefined]])(
+    "countPorts(%j) is %j",
+    (value, count) => expect(countPorts(value)).toBe(count),
+  );
 });
 
 describe("effects beyond the changed item", () => {

@@ -11,6 +11,7 @@ MCP server for Strata Cloud Manager, read-only unless `SCM_ALLOW_WRITE=true`. Ty
 - Resolve every folder or firewall through `Locations`: SCM answers an unknown folder with an empty list, not an error.
 - This is a public repository: never commit real tenant data (TSG IDs, serials, hostnames, addresses, ticket numbers).
 - Automated live tests use a View Only account. Real writes happen only together with the user. Never print or commit secrets.
+- `scripts/check-specs.mjs` runs weekly and fails when a path in `src/api/resources.ts` disappears from the published specs.
 - After adding a resource, run `scripts/smoke.mjs`: some endpoints in the published specs answer 404 or 500.
 
 ## API behaviour worth knowing

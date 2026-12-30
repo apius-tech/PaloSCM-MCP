@@ -8,6 +8,12 @@ const LABELS: Record<string, string> = {
   fqdn: "Address",
   static: "Members",
   dynamic: "Dynamic filter",
+  members: "Members",
+  port: "Port",
+  source_port: "Source port",
+  override: "Timeouts",
+  color: "Color",
+  comments: "Comments",
   description: "Description",
   tag: "Tags",
   action: "Action",
@@ -45,6 +51,16 @@ type View = Map<string, unknown>;
 function view(item: Item): View {
   const entries = Object.entries(item)
     .filter(([key, value]) => !HIDDEN.has(key) && value !== undefined)
+    // A service nests its fields: { tcp: { port, source_port, override } }.
+    .flatMap(([key, value]): Array<[string, unknown]> => {
+      if (key !== "protocol" || value === null || typeof value !== "object") return [[key, value]];
+      return Object.entries(value).flatMap(([protocol, fields]) =>
+        Object.entries((fields ?? {}) as Item).map(([field, content]): [string, unknown] => [
+          field,
+          field === "port" ? ({ kind: `${protocol} `, value: content } satisfies Typed) : content,
+        ]),
+      );
+    })
     .map(([key, value]): [string, unknown] => {
       if (key in ADDRESS_KINDS) return [LABELS[key], { kind: ADDRESS_KINDS[key], value } satisfies Typed];
       const group = (value as { group?: unknown } | null)?.group;
@@ -60,7 +76,7 @@ function show(value: unknown): string {
   if (isTyped(value)) return value.kind + show(value.value);
   if (Array.isArray(value)) return value.length ? value.map(show).join(", ") : "none";
   // Quote free text so it can't pass for another part of the approval dialog.
-  return typeof value === "string" && /^[\w.:/$-]+$/.test(value) ? value : JSON.stringify(value);
+  return typeof value === "string" && (/^[\w.:/$-]+$/.test(value) || /^[\d,-]+$/.test(value)) ? value : JSON.stringify(value);
 }
 
 /** One line per field that differs; for lists, what is added and removed. */
