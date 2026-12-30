@@ -245,7 +245,7 @@ describe("confirmation", () => {
     const fake = `${"x".repeat(60)} ▶ [2/2, OK = next] ↳ No firewalls`;
     const pages = confirmationPages(draft({ changes: Array.from({ length: 6 }, () => fake) }));
     expect(pages.join("").split("▶")).toHaveLength(pages.length + 1);
-    for (const page of pages) expect(page).toMatch(/^▶ \[\d+\/\d+, Accept = (next|APPLY)\] /);
+    for (const page of pages) expect(page).toMatch(/^▶ \[\d+\/\d+, OK = (next|APPLY)\] /);
     for (const row of pages.join("\n").split("\n")) if (/^(No firewalls|\[)/.test(row)) throw new Error(row);
   });
 
