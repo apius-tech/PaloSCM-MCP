@@ -2,7 +2,7 @@
 
 ## 3.0.0
 
-**The service account's role alone decides what the server can do.** The write tools are always there, and `SCM_ALLOW_WRITE` ("Allow changes" in the plugin) is gone; `false` no longer has an effect. To rule out changes, use an account with the *View Only Administrator* role. You still approve every change in a dialog.
+**The service account's role alone decides what the server can do.** The write tools are always there, and `SCM_ALLOW_WRITE` ("Allow changes" in the plugin) is gone; `false` no longer has an effect. To rule out changes, use an account whose only role is *View Only Administrator*. You still approve every change in a dialog.
 
 ## 2.4.0
 

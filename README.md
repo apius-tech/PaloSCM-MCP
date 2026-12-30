@@ -6,7 +6,7 @@
 
 > **Warning:** this server gives an AI model access to your firewall configuration. Models make mistakes. Give the service account only the role it needs, and read every change before you approve it.
 
-- **You decide what it can do** with the role of the service account. With *View Only Administrator* it can only read.
+- **You decide what it can do** with the roles of the service account. With *View Only Administrator* as its only role, it can only read.
 - **You approve every change** in a dialog opened by the server itself. The model can't answer it.
 - **No SDK, no telemetry, nothing written to disk.** Secrets in responses are masked.
 
@@ -93,7 +93,7 @@ With a service account whose role allows changes. SCM refuses them for any other
 - **Approval comes from a person.** The server asks through [MCP elicitation](https://modelcontextprotocol.io/specification/2025-06-18/client/elicitation) and shows the exact change, the firewalls it reaches and warnings, for example about very broad rules. A client without elicitation can't change anything. An automation that you set up to answer such dialogs bypasses this protection.
 - **What you approve is what runs.** A plan works once, expires after 30 minutes, and is refused if the item changed in the meantime.
 - **Small scope.** Only addresses, static address groups, services, service groups, tags and security rules can be changed. Changes stay in the candidate until a separately approved push.
-- **The role is the final safeguard.** The server has no switch of its own for read-only use; to rule out changes, use a View Only account.
+- **The role is the final safeguard.** The server has no switch of its own for read-only use; to rule out changes, use an account whose only role is *View Only Administrator*. Roles add up.
 
 ## Privacy
 

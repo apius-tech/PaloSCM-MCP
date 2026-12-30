@@ -33,7 +33,7 @@
       "type": "string",
       "title": "Client ID",
       "default": "",
-      "description": "Service account, name@TSG.iam.panserviceaccount.com. Its role decides what Claude can do: View Only Administrator can only read."
+      "description": "Service account, name@TSG.iam.panserviceaccount.com. Its roles decide what Claude can do: with View Only Administrator as the only role, it can only read."
     },
     "client_secret": {
       "type": "string",
