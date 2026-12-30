@@ -2140,7 +2140,7 @@ var ScmWriter = class {
 };
 
 // dist/server.js
-var VERSION = "4.0.0";
+var VERSION = "4.0.1";
 function fromEnvironment() {
   const transport = new Transport();
   return {

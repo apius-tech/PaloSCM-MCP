@@ -1,6 +1,6 @@
 {
   "name": "apius-palo-scm",
-  "version": "4.0.0",
+  "version": "4.0.1",
   "displayName": "Palo SCM MCP by Apius",
   "description": "Inspect and manage Palo Alto Networks firewalls in Strata Cloud Manager from Claude: rules, objects, network, incidents, unused and overly broad rules. The service account's role decides what is possible; you approve every change.",
   "author": {
@@ -9,6 +9,9 @@
   },
   "homepage": "https://github.com/apius-tech/PaloSCM-MCP",
   "repository": "https://github.com/apius-tech/PaloSCM-MCP",
+  "documentationUrl": "https://github.com/apius-tech/PaloSCM-MCP#readme",
+  "supportUrl": "https://github.com/apius-tech/PaloSCM-MCP/issues",
+  "privacyPolicyUrl": "https://github.com/apius-tech/PaloSCM-MCP#privacy",
   "license": "MIT",
   "keywords": [
     "palo-alto",
