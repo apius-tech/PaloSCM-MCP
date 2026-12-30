@@ -1,5 +1,9 @@
 # Changelog
 
+## 3.1.2
+
+The plugin has an icon.
+
 ## 3.1.1
 
 Long approval dialogs say "OK = next" instead of "Accept = next": the button is called Submit in the Claude desktop app.
