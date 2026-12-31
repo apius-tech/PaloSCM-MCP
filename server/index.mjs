@@ -11,6 +11,14 @@ import { execFile } from "node:child_process";
 import { delimiter } from "node:path";
 import { promisify } from "node:util";
 var run = promisify(execFile);
+var ConfigError = class extends Error {
+  missing;
+  constructor(message2, missing = false) {
+    super(message2);
+    this.missing = missing;
+  }
+};
+var NEXT = "Call get_started for the steps.";
 function setting(env, name2) {
   const value = env[name2]?.trim() ?? "";
   return /^\$\{[^}]*\}$/.test(value) ? "" : value;
@@ -39,26 +47,26 @@ async function readSecret(command, args) {
 async function loadCredentials(env = process.env) {
   const clientId = setting(env, "SCM_CLIENT_ID");
   if (!clientId)
-    throw new Error("SCM_CLIENT_ID is missing.");
+    throw new ConfigError(`The client ID (SCM_CLIENT_ID) is missing. ${NEXT}`, true);
   const tsgId = setting(env, "SCM_TSG_ID") || (/@(\d+)\.iam\.panserviceaccount\.com$/.exec(clientId)?.[1] ?? "");
   if (!/^\d+$/.test(tsgId))
-    throw new Error("SCM_CLIENT_ID must look like name@1234567890.iam.panserviceaccount.com. Otherwise set SCM_TSG_ID to the number of the tenant.");
+    throw new ConfigError(`The client ID (SCM_CLIENT_ID) must look like name@1234567890.iam.panserviceaccount.com. Copy it whole from SCM, or set SCM_TSG_ID to the number of the tenant. ${NEXT}`);
   let clientSecret = setting(env, "SCM_CLIENT_SECRET");
   let opRef = setting(env, "SCM_SECRET_OP_REF");
   if (clientSecret.startsWith("op://"))
     [opRef, clientSecret] = [clientSecret, ""];
   if (!clientSecret && opRef) {
     if (!opRef.startsWith("op://"))
-      throw new Error("SCM_SECRET_OP_REF must start with op://");
+      throw new ConfigError("SCM_SECRET_OP_REF must start with op://");
     clientSecret = await readSecret("op", ["read", opRef]);
     if (!clientSecret)
-      throw new Error("Could not read the client secret from 1Password. Unlock 1Password (approve its prompt) and try again.");
+      throw new ConfigError("Could not read the client secret from 1Password. Unlock 1Password (approve its prompt) and try again.");
   }
   if (!clientSecret && process.platform === "darwin") {
     clientSecret = await readSecret("security", ["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", clientId, "-w"]);
   }
   if (!clientSecret) {
-    throw new Error(`No client secret: set SCM_CLIENT_SECRET or SCM_SECRET_OP_REF, or add a "${KEYCHAIN_SERVICE}" keychain item.`);
+    throw new ConfigError(`The client secret (SCM_CLIENT_SECRET) is missing. ${NEXT}`);
   }
   return { tsgId, clientId, clientSecret };
 }
@@ -99,8 +107,8 @@ var RETRYABLE = /* @__PURE__ */ new Set([429, 502, 503, 504]);
 var SAFE_PATH = /^(\/(v\d+\.\d+|[A-Za-z0-9_-]+))+(:[a-z]+)?$/;
 var ApiError = class extends Error {
   status;
-  constructor(status, message) {
-    super(message);
+  constructor(status, message2) {
+    super(message2);
     this.status = status;
   }
 };
@@ -114,6 +122,10 @@ function errorText(status, body) {
   }
   const hint = status === 403 ? " (the service account's role doesn't allow this)" : "";
   return `SCM API returned HTTP ${status}${hint}: ${detail}`;
+}
+function loginError(status, tsgId) {
+  const reason = status === 401 ? "SCM doesn't accept this client ID and secret. Copy both again; if the secret is lost, reset it in SCM." : status === 500 ? `Probably the account has no access to tenant ${tsgId}. Check the number in the client ID or SCM_TSG_ID, and that the account has a role.` : "Try again in a moment.";
+  return `SCM login failed (HTTP ${status}). ${reason} Call get_started for help.`;
 }
 var Transport = class {
   load;
@@ -147,7 +159,7 @@ var Transport = class {
     });
     if (!response.ok) {
       this.credentials = void 0;
-      throw new ApiError(response.status, `SCM login failed (HTTP ${response.status}). Check the client ID, secret and TSG ID.`);
+      throw new ApiError(response.status, loginError(response.status, tsgId));
     }
     const body = await response.json();
     this.token = { value: body.access_token, expiresAt: Date.now() + ((body.expires_in ?? 900) - 60) * 1e3 };
@@ -157,6 +169,16 @@ var Transport = class {
   async account() {
     await this.accessToken();
     return (await this.credentials).clientId;
+  }
+  /** Roles of the service account in any scope, as named in its access token. Empty when the token doesn't say. */
+  async roles() {
+    const token = await this.accessToken();
+    try {
+      const { access } = JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString());
+      return [...new Set(Object.values(access ?? {}).flat())].filter((role) => role !== "base").map(String);
+    } catch {
+      return [];
+    }
   }
   accessToken() {
     if (this.token && Date.now() < this.token.expiresAt)
@@ -256,6 +278,16 @@ var ScmClient = class {
     if (!READ_PATH.test(path))
       return Promise.reject(new Error(`Refused unsafe API path: ${path}`));
     return this.transport.send("GET", path, { ...options, query: query2 });
+  }
+  /** Roles of the service account. Logs in first, so it also checks the settings. */
+  roles() {
+    return this.transport.roles();
+  }
+  /** Fails when this account can't read logs in the region. */
+  async canReadLogs(region) {
+    const now = Date.now() * 1e3;
+    const rules = [{ property: "event_time", operator: "between", values: [now - 6e7, now] }];
+    await this.search("logs-system", { properties: [{ property: "event_time" }], filter: { rules }, pagination: { page_size: 1, page_number: 1 }, count: 1 }, { host: `logs-${region}`, retry: false });
   }
   /** Runs one of the allowed POST searches. */
   search(name2, body, options = {}) {
@@ -599,8 +631,8 @@ function registerTool({ server }, name2, title, description2, shape, hints, hand
       const result = await handler(args);
       return { content: [{ type: "text", text: JSON.stringify(result) }] };
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      return { isError: true, content: [{ type: "text", text: `Error: ${message}` }] };
+      const message2 = error instanceof Error ? error.message : String(error);
+      return { isError: true, content: [{ type: "text", text: `Error: ${message2}` }] };
     }
   };
   server.registerTool(name2, { title, description: description2, inputSchema: z.object(shape), annotations: { title, ...hints, openWorldHint: true } }, callback);
@@ -1303,6 +1335,70 @@ function registerSetupTools(context) {
   readTool(context, "list_snippets", "List Snippets", "Configuration snippets and the folders they are attached to.", { filter: paging.filter, limit: paging.limit, offset: paging.offset }, async (options) => page(await client.list("/config/setup/v1/snippets"), { own_only: false, names_only: false, ...options }));
 }
 
+// dist/tools/start.js
+var INSTRUCTIONS = "Reads and changes Palo Alto Networks firewalls managed by Strata Cloud Manager (SCM). When someone uses this server for the first time, asks what it can do, or any tool reports missing settings or a failed login, call get_started and guide them through its answer in their language, one step at a time. Never ask for the client secret in the conversation: it belongs only in the settings form.";
+var CREATE_ACCOUNT = [
+  "Open https://stratacloudmanager.paloaltonetworks.com/settings/iam/access (System Settings > Identity & Access Management) and select your tenant. This takes an administrator who may manage identities.",
+  "Press Add Identity, choose the identity type Service Account and give it a name, e.g. claude-mcp.",
+  "Copy the Client ID and Client Secret right away: SCM shows the secret only once.",
+  "Assign a role for All Apps & Services. To start safely choose View Only Administrator: then nothing can be changed."
+];
+var DESKTOP = "Claude desktop app: Settings > Extensions > Palo SCM MCP by Apius > Configure. Enter both values, save, and start a new conversation.";
+var CODE = "Claude Code: type /plugin configure apius-palo-scm@apius-palo-scm, enter both values, then type /reload-plugins.";
+var OTHER = "Other clients: set SCM_CLIENT_ID and SCM_CLIENT_SECRET in the server's configuration and restart it.";
+function whereToConfigure(client) {
+  if (client === "claude-code")
+    return [CODE];
+  if (client && /^claude/i.test(client))
+    return [DESKTOP];
+  return [DESKTOP, CODE, OTHER];
+}
+var message = (error) => error instanceof Error ? error.message : String(error);
+function registerStartTools(context) {
+  const { server, client, region } = context;
+  readTool(context, "get_started", "Get Started", "Checks the setup (settings, login, role, region, firewalls, logs, approval dialogs) and says what to do next, with example requests. Use it on first use, when someone asks what this server can do, and when another tool reports missing settings or a failed login.", {}, async () => {
+    const configure = whereToConfigure(server.server.getClientVersion()?.name);
+    let roles;
+    try {
+      roles = await client.roles();
+    } catch (error) {
+      const missing = error instanceof ConfigError && error.missing;
+      return {
+        ready: false,
+        problem: message(error).replace(/ Call get_started .*$/, ""),
+        steps: missing ? [...CREATE_ACCOUNT, ...configure] : ["Fix the problem above. The settings are here:", ...configure],
+        keep_secret: "Don't paste the client secret into this conversation.",
+        then: "Call get_started again."
+      };
+    }
+    const [detected, devices] = await Promise.allSettled([region.get(), client.list("/config/setup/v1/devices")]);
+    const logs = await region.get("logging_service").then((name2) => client.canReadLogs(name2)).then(() => "available", (error) => `not available: ${message(error)}`);
+    const firewalls = devices.status === "fulfilled" ? devices.value : [];
+    const example = String((firewalls.find(({ is_connected }) => is_connected) ?? firewalls[0])?.hostname ?? "");
+    const readOnly = roles.length > 0 && roles.every((role) => role === "view_only_admin");
+    const dialogs = Boolean(server.server.getClientCapabilities()?.elicitation);
+    return {
+      ready: devices.status === "fulfilled" && firewalls.length > 0,
+      account: { roles, access: readOnly ? "read only" : "may be able to change the configuration, depending on its roles" },
+      region: detected.status === "fulfilled" ? detected.value : message(detected.reason),
+      firewalls: devices.status === "rejected" ? message(devices.reason) : firewalls.length ? { total: firewalls.length, connected: firewalls.filter(({ is_connected }) => is_connected === true).length } : "None. Either no firewall is managed by SCM in this tenant, or the account belongs to another tenant or has no role here.",
+      logs,
+      changes: readOnly ? "Off: the account can only read. To make changes later, give it a role that allows them." : dialogs ? "Possible. Every change is first shown in a dialog, and nothing happens until the user confirms it. A push to the firewalls is a separate step." : "Off: this app can't show the approval dialog, so changes are refused. Reading works.",
+      try_asking: firewalls.length ? [
+        "What are the most important open incidents?",
+        `Which rules on ${example} let traffic in from the internet?`,
+        `What did ${example} block in the last hour, and by which rule?`,
+        "Which rules have had no hits for 90 days?",
+        "Where is 10.1.2.3 used?",
+        ...!readOnly && dialogs ? ["Plan a new address object for our web server"] : []
+      ] : []
+    };
+  });
+  server.registerPrompt("get-started", { title: "Get started with Palo SCM", description: "Checks the setup and shows what you can ask" }, () => ({
+    messages: [{ role: "user", content: { type: "text", text: "Help me get started with Palo SCM: call get_started and guide me through the result step by step, in my language." } }]
+  }));
+}
+
 // dist/write/plans.js
 import { randomUUID } from "node:crypto";
 var LIFETIME_MS = 30 * 6e4;
@@ -1415,10 +1511,10 @@ var Plans = class {
     }
     this.asking = true;
     try {
-      for (const message of confirmationPages(plan)) {
+      for (const message2 of confirmationPages(plan)) {
         const answer = await this.server.server.elicitInput(
           // No fields on purpose: a checkbox next to Accept made people accept without ticking it.
-          { message, requestedSchema: { type: "object", properties: {} } },
+          { message: message2, requestedSchema: { type: "object", properties: {} } },
           { timeout: ANSWER_MS }
         );
         if (answer.action !== "accept") {
@@ -2374,7 +2470,7 @@ var ScmWriter = class {
 };
 
 // dist/server.js
-var VERSION = "4.2.0";
+var VERSION = "4.3.0";
 function fromEnvironment() {
   const transport = new Transport();
   return {
@@ -2384,9 +2480,10 @@ function fromEnvironment() {
   };
 }
 function createServer({ client, region: configured, writer } = fromEnvironment()) {
-  const server = new McpServer({ name: "apius-scm", version: VERSION });
+  const server = new McpServer({ name: "apius-scm", version: VERSION }, { instructions: INSTRUCTIONS });
   const region = new Region(client, configured);
   const context = { server, client, locations: new Locations(client), pending: new PendingChanges(client, region), region };
+  registerStartTools(context);
   registerSetupTools(context);
   registerConfigTools(context);
   registerSearchTools(context);
