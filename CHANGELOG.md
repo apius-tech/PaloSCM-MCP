@@ -2,7 +2,7 @@
 
 ## 4.4.0
 
-- **One approval dialog instead of several** in Claude Code's terminal (2.1.358 or later): the whole change is visible at once, one fact per row. Press ↓ and Enter to accept. Other apps still show pages.
+- **One approval dialog instead of several** in Claude Code's terminal (2.1.358 or later): the whole change is visible at once, one fact per row. Press ↑ ↑ Enter to accept. Other apps still show pages.
 - **`plan_decryption_rule`** creates, updates and deletes decryption rules, and `plan_rule_move` moves them.
 - **`plan_pbf_rule`** creates, updates and deletes policy-based forwarding rules. SCM's API can't move them.
 

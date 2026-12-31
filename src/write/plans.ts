@@ -38,9 +38,14 @@ export interface Change {
 const ROWS = 3;
 const ROW_WIDTH = 72;
 const MAX_PAGES = 12;
-// Its terminal version shows the description of a form field in full, so there one dialog can hold
-// a whole change. Other clients may hide descriptions, so they get pages. See scripts/try-dialog.sh.
-const FORM_ROWS = 20;
+const SEEN = "ok";
+// Its terminal version draws a form field as one row, "label: value", and says how many rows don't
+// fit the window. So there one dialog can hold a whole change. Field descriptions are no use: the
+// fullscreen mode cuts them. Other clients may draw forms in other ways, so they get pages.
+// Check with scripts/try-dialog.sh.
+const FORM_ROWS = 18;
+const FORM_LABEL = 24;
+const FORM_VALUE = 44;
 const FORM_SINCE = [2, 1, 358];
 
 /** Terminal columns, counting anything that might be drawn double-width (CJK, emoji, symbols) as two. */
@@ -53,13 +58,13 @@ const COUNTER = "▶";
 const CONTINUED = "↳ ";
 
 /** Lays facts out in rows, breaking at spaces. The first row of each page leaves `reserved` columns for the counter. */
-function layout(facts: string[], reserved: number, share = true): string[] {
+function layout(facts: string[], reserved: number): string[] {
   const rows: string[] = [];
   const room = () => ROW_WIDTH - ((rows.length - 1) % ROWS === 0 ? reserved : 0);
   const fits = (text: string) => width(rows.at(-1)! + text) <= room();
   for (const [index, fact] of facts.entries()) {
     // Short facts share a row to keep the number of pages down; the title stays on its own.
-    if (share && index > 1 && fits(SEPARATOR + fact)) {
+    if (index > 1 && fits(SEPARATOR + fact)) {
       rows[rows.length - 1] += SEPARATOR + fact;
       continue;
     }
@@ -98,29 +103,48 @@ export function confirmationPages({ title, changes, impact, warnings, tooLarge }
 
 export interface Dialog {
   message: string;
-  /** Shown in full below the message, as a form field that is already filled in. */
-  field?: { title: string; description: string; value: string };
+  /** Rows shown below the message, as form fields that are already filled in. */
+  rows?: Array<{ label: string; value: string }>;
+}
+
+/** Splits text at spaces into parts of at most FORM_VALUE columns. */
+function wrap(text: string): string[] {
+  const parts = [""];
+  for (const word of text.split(/(?<= )/)) {
+    if (parts.at(-1) !== "" && width(parts.at(-1)! + word.trimEnd()) > FORM_VALUE) parts.push("");
+    for (const char of word) {
+      if (width(parts.at(-1)! + char.trim()) > FORM_VALUE) parts.push("");
+      parts[parts.length - 1] += char;
+    }
+  }
+  return parts.map((part) => part.trim()).filter(Boolean);
 }
 
 /** The same facts in one dialog, one per row. Only a very long change takes more dialogs. */
 export function confirmationForms(draft: Draft): Dialog[] {
   const { title, changes, impact, warnings } = draft;
+  const rows = (fallback: string, fact: string) => {
+    const [, label, text] = /^([A-Z][\w ]*): (.+)$/su.exec(fact) ?? [];
+    const named = label !== undefined && label.length <= FORM_LABEL && fallback !== "WARNING";
+    // The client would show straight quotes escaped.
+    return wrap(safe(named ? text : fact).replaceAll('"', "”")).map((value, index) => ({ label: index ? "more" : named ? label : fallback, value }));
+  };
+  const all = [
+    ...warnings.flatMap((line) => rows("WARNING", line)),
+    ...impact.flatMap((line) => rows("Note", line)),
+    ...changes.flatMap((line) => rows("Change", line)),
+  ];
   const heading = layout([safe(title)], 0);
-  const rows = layout([...warnings.map((line) => `⚠️ ${safe(line)}`), ...impact.map(safe), ...changes.map(safe)], 0, false);
-  const count = Math.ceil(rows.length / FORM_ROWS);
-  // Pages also cover the extremes: a change that fits one message, a title that doesn't, and one that is too large.
-  if (heading.length + rows.length <= ROWS || heading.length > ROWS || count > MAX_PAGES) return confirmationPages(draft).map((message) => ({ message }));
+  const count = Math.ceil(all.length / FORM_ROWS);
+  // Pages also cover the extremes: a title that leaves no room for the counter, and a change that is too large.
+  if (heading.length >= ROWS || count > MAX_PAGES) return confirmationPages(draft).map((message) => ({ message }));
   return Array.from({ length: count }, (_, index) => ({
-    message: heading.join("\n"),
-    field: {
-      title: count > 1 ? `Change, part ${index + 1} of ${count}` : "Change",
-      description: rows.slice(index * FORM_ROWS, (index + 1) * FORM_ROWS).join("\n"),
-      value: index === count - 1 ? "apply" : "show the next part",
-    },
+    message: [...heading, ...(count > 1 ? [`${COUNTER} Part ${index + 1} of ${count}${index === count - 1 ? ". Accept = APPLY" : ". Accept = next part"}`] : [])].join("\n"),
+    rows: all.slice(index * FORM_ROWS, (index + 1) * FORM_ROWS),
   }));
 }
 
-/** Whether this is a client known to show field descriptions in full. */
+/** Whether this is a client known to draw form fields as rows. */
 export function showsForms(client?: { name: string; version: string }, entry = process.env.CLAUDE_CODE_ENTRYPOINT): boolean {
   if (client?.name !== "claude-code" || entry !== "cli") return false;
   const version = client.version.split(".").map(Number);
@@ -205,13 +229,15 @@ export class Plans {
     }
     this.asking = true;
     try {
-      for (const { message, field } of this.dialogs(plan)) {
+      for (const { message, rows = [] } of this.dialogs(plan)) {
         // Nothing to fill in: a checkbox next to Accept made people accept without ticking it.
         const properties: ElicitRequestFormParams["requestedSchema"]["properties"] = {};
-        if (field) properties.change = { type: "string", title: field.title, description: field.description, enum: [field.value], default: field.value };
+        for (const [index, { label, value }] of rows.entries()) {
+          properties[`row${index + 1}`] = { type: "string", title: label, oneOf: [{ const: SEEN, title: value }], default: SEEN };
+        }
         const answer = await this.server.server.elicitInput({ message, requestedSchema: { type: "object", properties } }, { timeout: ANSWER_MS });
-        if (answer.action === "accept" && field && answer.content?.change !== field.value) {
-          throw new Error("The user emptied the field in the dialog, so it is unclear whether they agree. Nothing was changed. Don't try again unless the user asks for it.");
+        if (answer.action === "accept" && Object.keys(properties).some((key) => answer.content?.[key] !== SEEN)) {
+          throw new Error("The user emptied a row in the dialog, so it is unclear whether they agree. Nothing was changed. Don't try again unless the user asks for it.");
         }
         if (answer.action !== "accept") {
           const what = answer.action === "decline" ? "declined the change" : "closed the dialog without answering";

@@ -329,21 +329,29 @@ describe("rules", () => {
 describe("one dialog for the whole change", () => {
   const draft = (over: object = {}) => ({ title: "Create x", changes: ["Source: a"], impact: ["Firewalls: FW-A"], warnings: [] as string[], run: async () => null, ...over });
 
+  const text = (forms: ReturnType<typeof confirmationForms>) => forms.flatMap(({ rows }) => rows ?? []).map(({ label, value }) => `${label}=${value}`);
+
   it("shows every fact on its own row, warnings first", () => {
-    expect(confirmationForms(draft({ warnings: ["broad"], changes: ["Source: a", "Users: any\nAction: allow"] }))).toEqual([
-      { message: "Create x", field: { title: "Change", description: "⚠️ broad\nFirewalls: FW-A\nSource: a\nUsers: any ⏎ Action: allow", value: "apply" } },
-    ]);
+    const [form, ...others] = confirmationForms(draft({ warnings: ["Very broad: all"], impact: ["Firewalls: FW-A", "Not live until a push"], changes: ["Source: a", 'Users: "x"\nAction: allow', 'Sends 1 change: tag "a"'] }));
+    expect(others).toEqual([]);
+    expect(form.message).toBe("Create x");
+    expect(text([form])).toEqual(["WARNING=Very broad: all", "Firewalls=FW-A", "Note=Not live until a push", "Source=a", "Users=”x” ⏎ Action: allow", "Sends 1 change=tag ”a”"]);
   });
 
-  it("needs no field for a short change", () => {
-    expect(confirmationForms(draft())).toEqual([{ message: "Create x\nFirewalls: FW-A  |  Source: a" }]);
+  it("wraps long values and keeps every character", () => {
+    const value = `${"category-name, ".repeat(12)}${"z".repeat(100)}漢字`;
+    const rows = confirmationForms(draft({ changes: [`URL category: ${value}`, `A label that is too long for the column: ${value}`] })).flatMap((form) => form.rows ?? []);
+    for (const row of rows) expect([...row.value].reduce((sum, char) => sum + (char.codePointAt(0)! >= 0x1100 ? 2 : 1), 0)).toBeLessThanOrEqual(44);
+    expect(rows.filter(({ label }) => label !== "more").map(({ label }) => label)).toEqual(["Firewalls", "URL category", "Change"]);
+    const joined = rows.map((row) => row.value).join("").replaceAll(" ", "");
+    expect(joined).toBe(`FW-A${value}Alabelthatistoolongforthecolumn:${value}`.replaceAll(" ", ""));
   });
 
   it("splits a very long change without losing anything", () => {
     const changes = Array.from({ length: 30 }, (_, index) => `Field${index}: value`);
     const forms = confirmationForms(draft({ changes }));
-    expect(forms.map(({ field }) => [field?.title, field?.value])).toEqual([["Change, part 1 of 2", "show the next part"], ["Change, part 2 of 2", "apply"]]);
-    expect(forms.map(({ field }) => field?.description).join("\n").split("\n")).toEqual(["Firewalls: FW-A", ...changes]);
+    expect(forms.map(({ message }) => message)).toEqual(["Create x\n▶ Part 1 of 2. Accept = next part", "Create x\n▶ Part 2 of 2. Accept = APPLY"]);
+    expect(text(forms)).toEqual(["Firewalls=FW-A", ...changes.map((line) => line.replace(": ", "="))]);
   });
 
   it("falls back to pages for a title that doesn't fit, and refuses what is too large", () => {
@@ -366,9 +374,10 @@ describe("one dialog for the whole change", () => {
   });
 
   it.each([
-    [{ change: "apply" }, 1],
+    [Object.fromEntries(Array.from({ length: 20 }, (_, index) => [`row${index + 1}`, "ok"])), 1],
+    [{ row1: "ok" }, 0],
     [{}, 0],
-  ])("applies the change only with the field still filled in: %j", async (content, count) => {
+  ])("applies the change only with every row still filled in: %j", async (content, count) => {
     vi.stubEnv("CLAUDE_CODE_ENTRYPOINT", "cli");
     const { planAndApply, writes, prompts } = await connect({ action: "accept", content } as never, { name: "claude-code", version: "2.1.358" });
     const result = await planAndApply("plan_address", { action: "create", name: "new", folder: "HQ-FW", ip_netmask: "10.0.0.7/32", description: "d", tag: ["t"] });

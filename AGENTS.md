@@ -5,7 +5,7 @@ MCP server for Strata Cloud Manager. The service account's role decides whether 
 ## Rules
 
 - `ScmClient` sends GET, plus POST only to the fixed read-only paths in `SEARCHES`. Never add another method or a free-form path to it.
-- Every write goes `plan_*` → `Plans.apply` → `ScmWriter`. Never call `ScmWriter` from anywhere else, never skip or pre-answer the elicitation, and build its text only from the plan. Claude Code shows only three lines of a message, but a form field's description in full. Its terminal version therefore gets the whole change in one form (`confirmationForms`); every other client gets pages of three lines (`confirmationPages`), because it may hide descriptions. Check with `scripts/try-dialog.sh`.
+- Every write goes `plan_*` → `Plans.apply` → `ScmWriter`. Never call `ScmWriter` from anywhere else, never skip or pre-answer the elicitation, and build its text only from the plan. Claude Code shows only three lines of a message. Its terminal version draws form fields as rows, so there the whole change is one form (`confirmationForms`); every other client gets pages of three lines (`confirmationPages`). Don't use field descriptions: the fullscreen mode cuts them. Check both modes with `scripts/try-dialog.sh`.
 - `ScmWriter` changes only the resources in `WRITABLE`, never retries a change whose outcome is unknown, and always pushes with `admin` set to its own account.
 - Tool input never becomes part of an API path, except IDs validated by a strict pattern. Paths live in `src/api/resources.ts`.
 - Resolve every folder or firewall through `Locations`: SCM answers an unknown folder with an empty list, not an error.
