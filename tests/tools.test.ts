@@ -67,7 +67,7 @@ describe("tools", () => {
   it("are marked read-only unless they plan or make a change", async () => {
     const all = (await (await connect()).client.listTools()).tools;
     const tools = all.filter(({ name }) => !/^(plan_|apply_plan$)/.test(name));
-    expect(tools).toHaveLength(27);
+    expect(tools).toHaveLength(28);
     for (const tool of tools) {
       expect(tool.annotations?.readOnlyHint, tool.name).toBe(true);
       expect(tool.description, tool.name).toMatch(/^\[READ-ONLY\]/);
