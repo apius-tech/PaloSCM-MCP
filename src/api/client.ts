@@ -39,6 +39,18 @@ export class ScmClient {
     return this.transport.send("GET", path, { ...options, query });
   }
 
+  /** Roles of the service account. Logs in first, so it also checks the settings. */
+  roles(): Promise<string[]> {
+    return this.transport.roles();
+  }
+
+  /** Fails when this account can't read logs in the region. */
+  async canReadLogs(region: string): Promise<void> {
+    const now = Date.now() * 1000;
+    const rules = [{ property: "event_time", operator: "between", values: [now - 60e6, now] }];
+    await this.search("logs-system", { properties: [{ property: "event_time" }], filter: { rules }, pagination: { page_size: 1, page_number: 1 }, count: 1 }, { host: `logs-${region}`, retry: false });
+  }
+
   /** Runs one of the allowed POST searches. */
   search(name: keyof typeof SEARCHES, body: unknown, options: Options = {}): Promise<unknown> {
     if (!Object.hasOwn(SEARCHES, name)) return Promise.reject(new Error(`Unknown search: ${name}`));

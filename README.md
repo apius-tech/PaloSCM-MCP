@@ -12,22 +12,31 @@
 
 ## Quick start
 
-You need Node.js 22.19 or later and an SCM service account: in SCM open **Common Services → Identity & Access → Add → Service Account**, give it a role (*View Only Administrator* for reading only), and keep its client ID and secret.
+### 1. Create a service account in SCM
 
-### Claude Code
+1. Open [Identity & Access Management](https://stratacloudmanager.paloaltonetworks.com/settings/iam/access) (**System Settings → Identity & Access Management**) and select your tenant.
+2. Press **Add Identity**, choose the type **Service Account** and give it a name.
+3. Copy the **Client ID** and **Client Secret**. SCM shows the secret only once.
+4. Assign a role for **All Apps & Services**. To start safely choose *View Only Administrator*: then nothing can be changed.
+
+### 2. Install
+
+**Claude desktop app:** download [`apius-palo-scm.mcpb`](https://github.com/apius-tech/PaloSCM-MCP/releases/latest/download/apius-palo-scm.mcpb), double-click it, press **Install** and enter the client ID and secret. The secret is kept in the system's secure storage. To update, install the newer file the same way.
+
+**Claude Code** (needs Node.js 22.19 or later):
 
 ```sh
 claude plugin marketplace add apius-tech/PaloSCM-MCP@claude-plugin
 claude plugin install apius-palo-scm@apius-palo-scm
 ```
 
-Then run `/plugin configure apius-palo-scm@apius-palo-scm` in Claude Code.
+Then type `/plugin configure apius-palo-scm@apius-palo-scm` in Claude Code, enter the client ID and secret, and type `/reload-plugins`.
 
-### Claude desktop app
+### 3. Say "Help me get started with Palo SCM"
 
-Download [`apius-palo-scm.mcpb`](https://github.com/apius-tech/PaloSCM-MCP/releases/latest/download/apius-palo-scm.mcpb), double-click it, press **Install** and enter the client ID and secret. The secret is kept in the system's secure storage. To update, install the newer file the same way.
+Claude checks the connection, tells you what the account can do and suggests first questions. If something is wrong, it guides you through the fix. Never paste the secret into the conversation.
 
-The server needs a client that can show its approval dialog. Where the app can't show one, changes are refused and only reading works.
+Changes need an app that can show the server's approval dialog. Where it can't, changes are refused and only reading works.
 
 ### Other MCP clients
 
@@ -69,6 +78,7 @@ The server needs a client that can show its approval dialog. Where the app can't
 
 | Tool | Shows |
 |---|---|
+| `get_started` | whether the setup works, what the account can do, and what to ask first |
 | `list_folders`, `list_snippets`, `list_devices` | hierarchy, firewalls, versions, HA, licences |
 | `get_rules` | security, NAT, decryption, app override, authentication, PBF, QoS, DoS and SD-WAN rules in evaluation order |
 | `get_objects` | addresses, groups, services, tags, applications, EDLs, HIP |

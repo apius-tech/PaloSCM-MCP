@@ -1,5 +1,9 @@
 # Changelog
 
+## 4.3.0
+
+**Guided first use:** say "Help me get started with Palo SCM". `get_started` checks the settings, login, role, region, firewalls, logs and approval dialogs, explains how to fix what is missing, and suggests first questions. Login and settings errors now say what is wrong and what to do.
+
 ## 4.2.0
 
 **`get_logs` reads firewall logs** from Strata Logging Service: traffic, threat, URL, decryption, GlobalProtect, User-ID, authentication, system and config, filtered by firewall or folder, time, address or subnet, port, action, severity, user, rule and application. *View Only Administrator* is enough.

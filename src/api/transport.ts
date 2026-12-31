@@ -62,6 +62,17 @@ function errorText(status: number, body: string): string {
   return `SCM API returned HTTP ${status}${hint}: ${detail}`;
 }
 
+/** SCM answers a wrong ID or secret with 401, and a tenant the account doesn't belong to with 500. */
+function loginError(status: number, tsgId: string): string {
+  const reason =
+    status === 401
+      ? "SCM doesn't accept this client ID and secret. Copy both again; if the secret is lost, reset it in SCM."
+      : status === 500
+        ? `Probably the account has no access to tenant ${tsgId}. Check the number in the client ID or SCM_TSG_ID, and that the account has a role.`
+        : "Try again in a moment.";
+  return `SCM login failed (HTTP ${status}). ${reason} Call get_started for help.`;
+}
+
 /** OAuth login and HTTP. Tools never use it directly: they get ScmClient or ScmWriter. */
 export class Transport {
   private credentials?: Promise<Credentials>;
@@ -95,7 +106,7 @@ export class Transport {
     });
     if (!response.ok) {
       this.credentials = undefined;
-      throw new ApiError(response.status, `SCM login failed (HTTP ${response.status}). Check the client ID, secret and TSG ID.`);
+      throw new ApiError(response.status, loginError(response.status, tsgId));
     }
     const body = (await response.json()) as { access_token: string; expires_in?: number };
     this.token = { value: body.access_token, expiresAt: Date.now() + ((body.expires_in ?? 900) - 60) * 1000 };
@@ -106,6 +117,18 @@ export class Transport {
   async account(): Promise<string> {
     await this.accessToken();
     return (await this.credentials!).clientId;
+  }
+
+  /** Roles of the service account in any scope, as named in its access token. Empty when the token doesn't say. */
+  async roles(): Promise<string[]> {
+    const token = await this.accessToken();
+    try {
+      const { access } = JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString()) as { access?: Record<string, string[]> };
+      // Every account has "base".
+      return [...new Set(Object.values(access ?? {}).flat())].filter((role) => role !== "base").map(String);
+    } catch {
+      return [];
+    }
   }
 
   private accessToken(): Promise<string> {

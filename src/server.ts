@@ -14,11 +14,12 @@ import { registerOperationsTools } from "./tools/operations.js";
 import { registerPostureTools } from "./tools/posture.js";
 import { registerSearchTools } from "./tools/search.js";
 import { registerSetupTools } from "./tools/setup.js";
+import { INSTRUCTIONS, registerStartTools } from "./tools/start.js";
 import { Plans } from "./write/plans.js";
 import { registerWriteTools } from "./write/tools.js";
 import { ScmWriter } from "./write/writer.js";
 
-export const VERSION = "4.2.0";
+export const VERSION = "4.3.0";
 
 interface Settings {
   client: ScmClient;
@@ -37,9 +38,10 @@ function fromEnvironment(): Settings {
 }
 
 export function createServer({ client, region: configured, writer }: Settings = fromEnvironment()): McpServer {
-  const server = new McpServer({ name: "apius-scm", version: VERSION });
+  const server = new McpServer({ name: "apius-scm", version: VERSION }, { instructions: INSTRUCTIONS });
   const region = new Region(client, configured);
   const context = { server, client, locations: new Locations(client), pending: new PendingChanges(client, region), region };
+  registerStartTools(context);
   registerSetupTools(context);
   registerConfigTools(context);
   registerSearchTools(context);
