@@ -1403,6 +1403,7 @@ function registerStartTools(context) {
 import { randomUUID } from "node:crypto";
 import { openSync } from "node:fs";
 import { WriteStream } from "node:tty";
+import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 var LIFETIME_MS = 30 * 6e4;
 var ANSWER_MS = 10 * 6e4;
 var ROWS = 3;
@@ -1554,7 +1555,11 @@ var Plans = class {
           // No fields on purpose: a checkbox next to Accept made people accept without ticking it.
           { message: message2, requestedSchema: { type: "object", properties: {} } },
           { timeout: ANSWER_MS }
-        );
+        ).catch((error) => {
+          if (!(error instanceof McpError) || error.code !== ErrorCode.RequestTimeout)
+            throw error;
+          throw new Error("Nobody answered the approval dialog in time. Nothing was changed. Don't try again unless the user asks for it.");
+        });
         if (answer.action !== "accept") {
           const what = answer.action === "decline" ? "declined the change" : "closed the dialog without answering";
           throw new Error(`The user ${what}. Nothing was changed. Don't try again unless the user asks for it.`);
@@ -2732,7 +2737,7 @@ var ScmWriter = class {
 };
 
 // dist/server.js
-var VERSION = "4.4.0";
+var VERSION = "4.4.1";
 function fromEnvironment() {
   const transport = new Transport();
   return {

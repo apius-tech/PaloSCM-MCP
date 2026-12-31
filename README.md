@@ -23,11 +23,12 @@
 
 | You use | Install |
 |---|---|
-| Chat in the **Claude desktop app** | the extension: one file, no terminal |
-| **Claude Code**, in a terminal or in the desktop app | the plugin |
+| The **Claude app** on a computer (chat and Cowork) | the extension: one file, no terminal, no Node.js |
+| **Claude Code**, in a terminal or in the app's Code tab | the plugin |
+| Claude in a **browser or on a phone** | nothing: the server runs on your computer, so use one of the above there |
 | Another MCP client | [see below](#other-mcp-clients) |
 
-**Extension:** download [`apius-palo-scm.mcpb`](https://github.com/apius-tech/PaloSCM-MCP/releases/latest/download/apius-palo-scm.mcpb), double-click it, press **Install** and enter the client ID and secret. The secret is kept in the system's secure storage. To update, install the newer file the same way.
+**Extension:** download [`apius-palo-scm.mcpb`](https://github.com/apius-tech/PaloSCM-MCP/releases/latest/download/apius-palo-scm.mcpb), double-click it, press **Install** and enter the client ID and secret. The secret is kept in the system's secure storage. To update, install the newer file the same way. In a Team or Enterprise plan an administrator may have to allow the extension.
 
 **Plugin** (needs Node.js 22.19 or later):
 
