@@ -326,6 +326,22 @@ describe("rules", () => {
   });
 });
 
+it("says plainly that nothing changed when nobody answers the dialog", async () => {
+  const { call, client, writes } = await connect(YES);
+  const plan = await call("plan_address", update);
+  client.setRequestHandler(ElicitRequestSchema, () => new Promise<never>(() => {}));
+  vi.useFakeTimers();
+  try {
+    // The client's own limit has to be longer than the server's.
+    const applied = client.callTool({ name: "apply_plan", arguments: { plan_id: plan.json.plan_id } }, undefined, { timeout: 60 * 60_000 });
+    await vi.advanceTimersByTimeAsync(11 * 60_000);
+    expect(JSON.stringify(await applied)).toContain("Nobody answered the approval dialog in time. Nothing was changed.");
+    expect(writes).toEqual([]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 describe("dialog width", () => {
   it("uses the whole terminal, but only Claude Code's own", () => {
     const measured = (columns?: number, name = "claude-code", entry = "cli") => rowWidth({ name }, entry, () => columns);
