@@ -20,18 +20,6 @@
     "network-security"
   ],
   "userConfig": {
-    "tenant_id": {
-      "type": "string",
-      "title": "TSG ID",
-      "default": "",
-      "description": "Tenant Service Group ID: the number in the service account name."
-    },
-    "region": {
-      "type": "string",
-      "title": "Region",
-      "default": "",
-      "description": "Data region of the tenant, e.g. de, uk or americas. Needed only for incidents; a wrong region gives an empty list."
-    },
     "client_id": {
       "type": "string",
       "title": "Client ID",
@@ -43,13 +31,19 @@
       "title": "Client secret",
       "sensitive": true,
       "default": "",
-      "description": "Stored in your system's secure credential store. Leave empty when you use a 1Password reference."
+      "description": "The service account's secret, or a 1Password reference: op://vault/item/field. Stored in your system's secure credential store."
     },
     "secret_op_ref": {
       "type": "string",
       "title": "1Password reference",
       "default": "",
-      "description": "Instead of the secret: op://vault/item/field, read with the op CLI on first use."
+      "description": "Only if you keep it here instead of in the field above: op://vault/item/field."
+    },
+    "tenant_id": {
+      "type": "string",
+      "title": "TSG ID",
+      "default": "",
+      "description": "Only to work in another tenant than the one in the client ID. Leave empty otherwise."
     }
   }
 }

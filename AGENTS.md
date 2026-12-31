@@ -19,6 +19,7 @@ MCP server for Strata Cloud Manager. The service account's role decides whether 
 - A query with `device=` ignores `position` and returns the whole rulebase. Use `fetchRules`.
 - `/config/device/v1/*` settings answer HTTP 500 to `limit`/`offset`.
 - `total` is wrong on some endpoints (config versions report the page size).
+- `Region` reads the data region from `/subscription/v1/instances`, which answers HTTP 415 to clients that accept Brotli. Other apps of a tenant can run in other regions.
 - Incidents need the right `X-PANW-Region`; a wrong region gives an empty list, and an unknown filter property is ignored. Expose filters only as enums.
 - Config Cleanup calls the SCM manager `SCM`, Policy Optimizer calls it `cloud_managed`. Both match only rules defined directly in `location` and answer an unknown one with an empty list.
 - A push job (`CommitAndPush`) reports OK even when a firewall failed. Only its child jobs (`CommitAll`, by `parent_id`) show the real result. `config-versions/running` already names the new version while the firewall is still committing.

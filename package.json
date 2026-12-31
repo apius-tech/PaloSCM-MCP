@@ -1,6 +1,6 @@
 {
   "name": "palo-scm-mcp",
-  "version": "4.0.1",
+  "version": "4.1.0",
   "private": true,
   "description": "MCP server for Palo Alto Networks Strata Cloud Manager",
   "author": "Apius Technologies SA",
@@ -33,6 +33,7 @@
     "test": "vitest run",
     "typecheck": "tsc -p tsconfig.test.json",
     "build:plugin": "npm run build && node scripts/build-plugin.js",
+    "build:mcpb": "npm run build:plugin && node scripts/build-mcpb.mjs",
     "prepare": "npm run build"
   },
   "license": "MIT",
