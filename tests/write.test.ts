@@ -7,7 +7,7 @@ import { Transport } from "../src/api/transport.js";
 import { createServer } from "../src/server.js";
 import { pushResult } from "../src/tools/operations.js";
 import { describe as describeItem } from "../src/write/diff.js";
-import { confirmationForms, confirmationPages, showsForms } from "../src/write/plans.js";
+import { confirmationPages, rowWidth } from "../src/write/plans.js";
 import { isHuge, parseAddress } from "../src/api/ip.js";
 import { countPorts } from "../src/api/ports.js";
 import { ScmWriter } from "../src/write/writer.js";
@@ -77,11 +77,11 @@ function fakeScm() {
 type Answer = { action: "accept" | "decline" | "cancel"; content?: Record<string, never> };
 const YES: Answer = { action: "accept", content: {} };
 
-async function connect(answer?: Answer | (() => Answer), app = { name: "test", version: "1" }) {
+async function connect(answer?: Answer | (() => Answer)) {
   const scm = fakeScm();
   const transport = new Transport(async () => ({ tsgId: "1", clientId: "svc@1.iam", clientSecret: "s" }), 0);
   const server = createServer({ client: new ScmClient(transport), region: "de", writer: new ScmWriter(transport) });
-  const client = new Client(app, { capabilities: answer ? { elicitation: {} } : {} });
+  const client = new Client({ name: "test", version: "1" }, { capabilities: answer ? { elicitation: {} } : {} });
   const prompts: string[] = [];
   if (answer) {
     client.setRequestHandler(ElicitRequestSchema, async ({ params }) => {
@@ -326,65 +326,32 @@ describe("rules", () => {
   });
 });
 
-describe("one dialog for the whole change", () => {
-  const draft = (over: object = {}) => ({ title: "Create x", changes: ["Source: a"], impact: ["Firewalls: FW-A"], warnings: [] as string[], run: async () => null, ...over });
-
-  const text = (forms: ReturnType<typeof confirmationForms>) => forms.flatMap(({ rows }) => rows ?? []).map(({ label, value }) => `${label}=${value}`);
-
-  it("shows every fact on its own row, warnings first", () => {
-    const [form, ...others] = confirmationForms(draft({ warnings: ["Very broad: all"], impact: ["Firewalls: FW-A", "Not live until a push"], changes: ["Source: a", 'Users: "x"\nAction: allow', 'Sends 1 change: tag "a"'] }));
-    expect(others).toEqual([]);
-    expect(form.message).toBe("Create x");
-    expect(text([form])).toEqual(["WARNING=Very broad: all", "Firewalls=FW-A", "Note=Not live until a push", "Source=a", "Users=”x” ⏎ Action: allow", "Sends 1 change=tag ”a”"]);
+describe("dialog width", () => {
+  it("uses the whole terminal, but only Claude Code's own", () => {
+    const measured = (columns?: number, name = "claude-code", entry = "cli") => rowWidth({ name }, entry, () => columns);
+    expect([measured(160), measured(80), measured(40), measured(undefined), measured(900)]).toEqual([152, 72, 72, 72, 200]);
+    expect(measured(160, "claude-code", "claude-desktop")).toBe(72);
+    expect(measured(160, "other")).toBe(72);
   });
 
-  it("wraps long values and keeps every character", () => {
-    const value = `${"category-name, ".repeat(12)}${"z".repeat(100)}漢字`;
-    const rows = confirmationForms(draft({ changes: [`URL category: ${value}`, `A label that is too long for the column: ${value}`] })).flatMap((form) => form.rows ?? []);
-    for (const row of rows) expect([...row.value].reduce((sum, char) => sum + (char.codePointAt(0)! >= 0x1100 ? 2 : 1), 0)).toBeLessThanOrEqual(44);
-    expect(rows.filter(({ label }) => label !== "more").map(({ label }) => label)).toEqual(["Firewalls", "URL category", "Change"]);
-    const joined = rows.map((row) => row.value).join("").replaceAll(" ", "");
-    expect(joined).toBe(`FW-A${value}Alabelthatistoolongforthecolumn:${value}`.replaceAll(" ", ""));
+  it("puts a whole new rule on one page of a wide terminal", () => {
+    const changes = [
+      "Description: \"Exempt banking\"", "Action: no-decrypt", "From zone: LAN", "Source: any", "Users: any", "To zone: INTERNET", "Destination: any",
+      "Service: any", "URL category: financial-services, health-and-medicine", "Traffic: outgoing (SSL forward proxy)", "Log failed handshakes: yes", "Section: pre-rules",
+    ]; // prettier-ignore
+    const rule = { title: "Create decryption rule \"banking\" in HQ", warnings: ["No logs are sent (no log profile)"], impact: ["Firewalls: FW-A, FW-B"], changes, run: async () => null };
+    const pages = confirmationPages(rule, 172);
+    expect(pages).toHaveLength(1);
+    expect(pages[0].split("\n")).toHaveLength(3);
+    for (const row of pages[0].split("\n")) expect(row.length).toBeLessThanOrEqual(172);
+    for (const part of ["Source: any", "Destination: any", "Any: users, service", "Section: pre-rules"]) expect(pages[0]).toContain(part);
+    expect(confirmationPages(rule).length).toBeGreaterThan(1);
   });
 
-  it("splits a very long change without losing anything", () => {
-    const changes = Array.from({ length: 30 }, (_, index) => `Field${index}: value`);
-    const forms = confirmationForms(draft({ changes }));
-    expect(forms.map(({ message }) => message)).toEqual(["Create x\n▶ Part 1 of 2. Accept = next part", "Create x\n▶ Part 2 of 2. Accept = APPLY"]);
-    expect(text(forms)).toEqual(["Firewalls=FW-A", ...changes.map((line) => line.replace(": ", "="))]);
-  });
-
-  it("falls back to pages for a title that doesn't fit, and refuses what is too large", () => {
-    const title = `Update tag "${"n".repeat(300)}"`;
-    expect(confirmationForms(draft({ title }))).toEqual(confirmationPages(draft({ title })).map((message) => ({ message })));
-    expect(() => confirmationForms(draft({ changes: Array.from({ length: 400 }, () => "x".repeat(70)) }))).toThrow("too large");
-  });
-
-  it.each([
-    ["claude-code", "2.1.358", "cli", true],
-    ["claude-code", "2.2.0", "cli", true],
-    ["claude-code", "3.0", "cli", true],
-    ["claude-code", "2.1.357", "cli", false],
-    ["claude-code", "1.9.999", "cli", false],
-    ["claude-code", "unknown", "cli", false],
-    ["claude-code", "2.1.400", "claude-desktop", false],
-    ["other", "9.0.0", "cli", false],
-  ])("is used by %s %s started as %s: %s", (name, version, entry, expected) => {
-    expect(showsForms({ name, version }, entry)).toBe(expected);
-  });
-
-  it.each([
-    [Object.fromEntries(Array.from({ length: 20 }, (_, index) => [`row${index + 1}`, "ok"])), 1],
-    [{ row1: "ok" }, 0],
-    [{}, 0],
-  ])("applies the change only with every row still filled in: %j", async (content, count) => {
-    vi.stubEnv("CLAUDE_CODE_ENTRYPOINT", "cli");
-    const { planAndApply, writes, prompts } = await connect({ action: "accept", content } as never, { name: "claude-code", version: "2.1.358" });
-    const result = await planAndApply("plan_address", { action: "create", name: "new", folder: "HQ-FW", ip_netmask: "10.0.0.7/32", description: "d", tag: ["t"] });
-    vi.unstubAllEnvs();
-    expect(prompts).toHaveLength(1);
-    expect(writes).toHaveLength(count);
-    expect(result.failed).toBe(count === 0);
+  it("never hides that a value changes to any", () => {
+    const [page] = confirmationPages({ title: "Update x", warnings: [], impact: [], changes: ["Service: web → any", "Users: any", "URL category: any"], run: async () => null });
+    expect(page).toContain("Service: web → any");
+    expect(page).toContain("Any: users, URL category");
   });
 });
 
