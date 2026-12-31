@@ -23,6 +23,12 @@ claude plugin install apius-palo-scm@apius-palo-scm
 
 Then run `/plugin configure apius-palo-scm@apius-palo-scm` in Claude Code.
 
+### Claude desktop app
+
+Download [`apius-palo-scm.mcpb`](https://github.com/apius-tech/PaloSCM-MCP/releases/latest/download/apius-palo-scm.mcpb), double-click it, press **Install** and fill in the form. A client secret typed there is kept in the system's secure storage. To update, install the newer file the same way.
+
+The server needs a client that can show its approval dialog. Where the app can't show one, changes are refused and only reading works.
+
 ### Other MCP clients
 
 ```json

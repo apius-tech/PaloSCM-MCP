@@ -11,6 +11,12 @@ describe("loadCredentials", () => {
     await expect(loadCredentials({})).rejects.toThrow("SCM_TSG_ID");
     await expect(loadCredentials({ SCM_TSG_ID: "1" })).rejects.toThrow("SCM_CLIENT_ID");
   });
+  it("treats the placeholder of an empty setting as missing", async () => {
+    const empty = "${user_config.secret_op_ref}";
+    expect(await loadCredentials({ ...base, SCM_CLIENT_SECRET: "s", SCM_SECRET_OP_REF: empty })).toMatchObject({ clientSecret: "s" });
+    await expect(loadCredentials({ ...base, SCM_TSG_ID: empty })).rejects.toThrow("SCM_TSG_ID");
+    expect(loadRegion({ SCM_REGION: "${user_config.region}" })).toBeUndefined();
+  });
   it("accepts only op:// references", async () => {
     await expect(loadCredentials({ ...base, SCM_SECRET_OP_REF: "--help" })).rejects.toThrow("op://");
   });

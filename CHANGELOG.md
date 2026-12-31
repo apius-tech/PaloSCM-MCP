@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.1.0
+
+**Install in the Claude desktop app with a double-click:** every release now has an `apius-palo-scm.mcpb` file with a form for the settings. The app doesn't pass plugin settings to a server, so the plugin alone can't start there.
+
+The 1Password CLI is also found when the server is started by a desktop app.
+
 ## 4.0.1
 
 The plugin links to its documentation, support and privacy information.
