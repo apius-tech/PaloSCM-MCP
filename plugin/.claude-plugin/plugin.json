@@ -38,6 +38,12 @@
       "title": "1Password reference",
       "default": "",
       "description": "Only if you keep it here instead of in the field above: op://vault/item/field."
+    },
+    "tenant_id": {
+      "type": "string",
+      "title": "TSG ID",
+      "default": "",
+      "description": "Only to work in another tenant than the one in the client ID. Leave empty otherwise."
     }
   }
 }

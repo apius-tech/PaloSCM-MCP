@@ -64,8 +64,12 @@ if [[ -n "$(git ls-remote origin "refs/heads/$branch")" ]]; then
 fi
 
 release() { # Creates the GitHub release of a version, unless it exists: release <version> <source commit>
-  local text notes files=()
-  if $dry_run || gh release view "v$1" >/dev/null 2>&1; then return; fi
+  local text notes files=() draft
+  if $dry_run; then return; fi
+  draft="$(gh release view "v$1" --json isDraft --jq .isDraft 2>/dev/null || true)"
+  if [[ "$draft" == false ]]; then return; fi
+  # A failed upload can leave a draft without the files behind.
+  if [[ "$draft" == true ]]; then gh release delete "v$1" --yes; fi
   text="$(awk -v heading="## $1" '$0 == heading { on = 1; next } /^## / { on = 0 } on' CHANGELOG.md)"
   if [[ -n "$text" ]]; then notes=(--notes "$text"); else notes=(--generate-notes); fi
   # The desktop extension is packed from build/plugin, so only a release of that version gets one.
