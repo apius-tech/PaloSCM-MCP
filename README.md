@@ -25,7 +25,7 @@ Then run `/plugin configure apius-palo-scm@apius-palo-scm` in Claude Code.
 
 ### Claude desktop app
 
-Download [`apius-palo-scm.mcpb`](https://github.com/apius-tech/PaloSCM-MCP/releases/latest/download/apius-palo-scm.mcpb), double-click it, press **Install** and fill in the form. A client secret typed there is kept in the system's secure storage. To update, install the newer file the same way.
+Download [`apius-palo-scm.mcpb`](https://github.com/apius-tech/PaloSCM-MCP/releases/latest/download/apius-palo-scm.mcpb), double-click it, press **Install** and enter the client ID and secret. The secret is kept in the system's secure storage. To update, install the newer file the same way.
 
 The server needs a client that can show its approval dialog. Where the app can't show one, changes are refused and only reading works.
 
@@ -38,10 +38,8 @@ The server needs a client that can show its approval dialog. Where the app can't
       "command": "npx",
       "args": ["-y", "github:apius-tech/PaloSCM-MCP"],
       "env": {
-        "SCM_TSG_ID": "1234567890",
         "SCM_CLIENT_ID": "mcp@1234567890.iam.panserviceaccount.com",
-        "SCM_CLIENT_SECRET": "your-secret",
-        "SCM_REGION": "de"
+        "SCM_CLIENT_SECRET": "your-secret"
       }
     }
   }
@@ -52,11 +50,11 @@ The server needs a client that can show its approval dialog. Where the app can't
 
 | Variable | Meaning |
 |---|---|
-| `SCM_TSG_ID`, `SCM_CLIENT_ID` | tenant and service account (required) |
-| `SCM_CLIENT_SECRET` | the secret, or use one of the next two |
-| `SCM_SECRET_OP_REF` | 1Password reference `op://vault/item/field`, read with the `op` CLI |
-| *(macOS keychain)* | used when both are empty: `security add-generic-password -s PaloSCM-MCP -a "<client id>" -w` |
-| `SCM_REGION` | data region, needed for incidents. SCM returns an empty list for a wrong region |
+| `SCM_CLIENT_ID` | service account, `name@<TSG ID>.iam.panserviceaccount.com` (required) |
+| `SCM_CLIENT_SECRET` | the secret, or a 1Password reference `op://vault/item/field`, read with the `op` CLI |
+| *(macOS keychain)* | used when the secret is empty: `security add-generic-password -s PaloSCM-MCP -a "<client id>" -w` |
+| `SCM_TSG_ID` | only to work in another tenant than the one in the client ID |
+| `SCM_REGION` | only if the data region can't be detected, e.g. `de` |
 
 ## Try asking
 

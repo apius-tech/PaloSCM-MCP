@@ -47,23 +47,20 @@ function affected(incident: Item): string[] {
 
 export function registerIncidentTools(context: Context): void {
   const { client, region } = context;
-  const headers = () => {
-    if (!region) throw new Error("Set SCM_REGION to your tenant's data region (e.g. de, uk, americas). SCM returns an empty list for a wrong region.");
-    return { "X-PANW-Region": region };
-  };
+  const headers = async () => ({ "X-PANW-Region": await region.get() });
 
-  const search = (options: Filters, page: number, size: number) => {
+  const search = async (options: Filters, page: number, size: number) => {
     const rules: Item[] = [];
     if (options.status !== "any") rules.push({ property: "status", operator: "in", values: [options.status] });
     if (options.severity?.length) rules.push({ property: "severity", operator: "in", values: options.severity });
     if (options.product?.length) rules.push({ property: "product", operator: "in", values: options.product });
     if (options.code) rules.push({ property: "code", operator: "in", values: [options.code] });
     if (options.raised_last_days) rules.push({ property: "raised_time", operator: "last_n_days", values: [options.raised_last_days] });
-    return client.search(
+    return (await client.search(
       "incidents",
       { filter: { rules }, pagination: { page_size: size, page_number: page, order_by: [{ property: "updated_time", order: "desc" }] } },
-      { headers: headers() },
-    ) as Promise<SearchResult>;
+      { headers: await headers() },
+    )) as SearchResult;
   };
 
   readTool(
@@ -90,7 +87,7 @@ export function registerIncidentTools(context: Context): void {
       }
       const order = (severity: unknown) => SEVERITIES.indexOf(severity as (typeof SEVERITIES)[number]);
       return {
-        region,
+        region: await region.get(),
         total: total_count,
         ...(incidents.length < total_count ? { counted: incidents.length } : {}),
         groups: [...groups.values()].sort((a, b) => order(a.severity) - order(b.severity) || b.count - a.count),
@@ -107,7 +104,7 @@ export function registerIncidentTools(context: Context): void {
     async ({ page, page_size, ...options }) => {
       const { header, data } = await search(options, page, page_size);
       return {
-        region,
+        region: await region.get(),
         total: header.pagination.total_count,
         ...(page < header.pagination.page_count ? { next_page: page + 1 } : {}),
         items: data.map((incident) => ({
@@ -135,9 +132,9 @@ export function registerIncidentTools(context: Context): void {
     "Description, evidence, remediation and related alerts of one incident.",
     { incident_id: z.string().regex(/^[A-Za-z0-9_-]+$/).describe("incident_id from list_incidents") },
     async ({ incident_id }) => {
-      const body = (await client.get(`/incidents/v1/details/${incident_id}`, {}, { headers: headers() })) as { data?: Item[] } | Item;
+      const body = (await client.get(`/incidents/v1/details/${incident_id}`, {}, { headers: await headers() })) as { data?: Item[] } | Item;
       const incident = "header" in body || Array.isArray(body.data) ? (body.data as Item[] | undefined)?.[0] : body;
-      if (!incident) throw new Error(`Incident ${incident_id} was not found in region "${region}".`);
+      if (!incident) throw new Error(`Incident ${incident_id} was not found in region "${await region.get()}".`);
       return prune(incident);
     },
   );

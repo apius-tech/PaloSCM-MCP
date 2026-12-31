@@ -1,4 +1,5 @@
 import type { Item, ScmClient } from "./client.js";
+import type { Region } from "./region.js";
 import type { PanelHost } from "./transport.js";
 
 const VERSIONS = "/config/operations/v1/config-versions";
@@ -26,16 +27,15 @@ export class PendingChanges {
 
   constructor(
     private readonly client: ScmClient,
-    private readonly region?: string,
+    private readonly region: Region,
   ) {}
 
   async list(): Promise<PendingChange[]> {
-    if (!this.region) throw new Error("SCM_REGION is not set");
     const { data } = (await this.client.get(VERSIONS, { limit: 1 })) as { data?: Item[] };
     const latest = data?.[0];
     if (typeof latest?.id !== "number") throw new Error("SCM did not report its latest configuration version");
     // Checked every time: a host that doesn't know the latest version would answer for an older one.
-    if (!this.host || !(await this.knows(this.host, latest).catch(() => false))) this.host = await this.findHost(latest, this.region);
+    if (!this.host || !(await this.knows(this.host, latest).catch(() => false))) this.host = await this.findHost(latest, await this.region.get());
 
     const answer = (await this.client.get(`${PANEL_VERSIONS}/compare/version`, { from: latest.id }, this.options(this.host))) as {
       result?: { "@status"?: unknown; result?: unknown };

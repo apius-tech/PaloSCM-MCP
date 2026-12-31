@@ -2,7 +2,9 @@
 
 ## 4.1.0
 
-**Install in the Claude desktop app with a double-click:** every release now has an `apius-palo-scm.mcpb` file with a form for the settings. The app doesn't pass plugin settings to a server, so the plugin alone can't start there.
+**Install in the Claude desktop app with a double-click:** every release now has an `apius-palo-scm.mcpb` file that asks only for the client ID and secret. The app doesn't pass plugin settings to a server, so the plugin alone can't start there.
+
+**Less to configure:** the TSG ID comes from the client ID, the data region from SCM, and `SCM_CLIENT_SECRET` also takes a 1Password reference (`op://…`). `SCM_TSG_ID` and `SCM_REGION` still override this; the plugin no longer asks for them.
 
 The 1Password CLI is also found when the server is started by a desktop app.
 

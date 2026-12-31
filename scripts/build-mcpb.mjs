@@ -1,5 +1,6 @@
 // Packs build/plugin/ into build/apius-palo-scm.mcpb, which the Claude desktop app installs on a
-// double-click, with a form for the settings. Same server, name, version and settings as the plugin.
+// double-click, with a form for the settings. Same server, name, version and texts as the plugin.
+// Two fields are enough here: the secret field also takes a 1Password reference.
 // Runs in the CI job that has a write token, so it uses nothing from npm.
 import { execFileSync } from "node:child_process";
 import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -10,8 +11,7 @@ const OUT = "build/mcpb";
 const readJson = (path) => JSON.parse(readFileSync(path, "utf8"));
 
 const plugin = readJson(`${PLUGIN}/.claude-plugin/plugin.json`);
-const [server] = Object.values(readJson(`${PLUGIN}/.mcp.json`).mcpServers);
-const required = new Set(["tenant_id", "client_id"]);
+const FIELDS = { client_id: "SCM_CLIENT_ID", client_secret: "SCM_CLIENT_SECRET" };
 
 const manifest = {
   manifest_version: "0.3",
@@ -31,15 +31,19 @@ const manifest = {
   server: {
     type: "node",
     entry_point: "server/index.mjs",
-    mcp_config: { command: "node", args: ["${__dirname}/server/index.mjs"], env: server.env },
+    mcp_config: {
+      command: "node",
+      args: ["${__dirname}/server/index.mjs"],
+      env: Object.fromEntries(Object.entries(FIELDS).map(([field, name]) => [name, `\${user_config.${field}}`])),
+    },
   },
   tools_generated: true,
   compatibility: { runtimes: { node: ">=22.19.0" } },
   user_config: Object.fromEntries(
-    Object.entries(plugin.userConfig).map(([key, { default: empty, ...field }]) => [
-      key,
-      required.has(key) ? { ...field, required: true } : { ...field, required: false, default: empty },
-    ]),
+    Object.keys(FIELDS).map((key) => {
+      const { type, title, description, sensitive } = plugin.userConfig[key];
+      return [key, { type, title, description, sensitive, required: true }];
+    }),
   ),
 };
 

@@ -1,3 +1,4 @@
+import type { Region } from "../api/region.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { Item, ScmClient } from "../api/client.js";
@@ -10,7 +11,7 @@ export interface Context {
   locations: Locations;
   pending: PendingChanges;
   /** Data region of the tenant, e.g. "de". */
-  region?: string;
+  region: Region;
 }
 
 export const location = z.string().min(1).describe('Folder (e.g. "Branch-FW", "All") or firewall hostname/serial. Results include inherited items.');

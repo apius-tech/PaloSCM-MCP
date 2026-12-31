@@ -3,6 +3,7 @@ import { ScmClient } from "./api/client.js";
 import { Locations } from "./api/locations.js";
 import { PendingChanges } from "./api/pending.js";
 import { Transport } from "./api/transport.js";
+import { Region } from "./api/region.js";
 import { loadRegion } from "./config.js";
 import { registerConfigTools } from "./tools/config.js";
 import { registerIncidentTools } from "./tools/incidents.js";
@@ -20,6 +21,7 @@ export const VERSION = "4.1.0";
 
 interface Settings {
   client: ScmClient;
+  /** Overrides the detected region. */
   region?: string;
   writer: ScmWriter;
 }
@@ -33,8 +35,9 @@ function fromEnvironment(): Settings {
   };
 }
 
-export function createServer({ client, region, writer }: Settings = fromEnvironment()): McpServer {
+export function createServer({ client, region: configured, writer }: Settings = fromEnvironment()): McpServer {
   const server = new McpServer({ name: "apius-scm", version: VERSION });
+  const region = new Region(client, configured);
   const context = { server, client, locations: new Locations(client), pending: new PendingChanges(client, region), region };
   registerSetupTools(context);
   registerConfigTools(context);

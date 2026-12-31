@@ -29,13 +29,14 @@ const DATA: Record<string, Item[]> = {
   "/config/security/v1/security-rules": [{ name: "r1", folder: "HQ-FW", source: ["outer"], log_setting: "CDL" }],
 };
 
-async function connect(region: string | undefined = "de") {
+async function connect(region: string | undefined = "de", instances: unknown = []) {
   const queries: Array<{ path: string; query: Query }> = [];
   const list = async (path: string, query: Query = {}) => {
     queries.push({ path, query });
     return query.position === "post" ? [] : (DATA[path] ?? []);
   };
   const get = async (path: string, query: Query = {}) => {
+    if (path === "/subscription/v1/instances") return instances;
     if (!path.includes("zerohit")) return list(path, query);
     queries.push({ path, query });
     const all = [3, 90, 40].map((days, i) => ({ name: `z${i}`, location: "HQ-FW", days_with_zero_hits: days }));
@@ -121,9 +122,21 @@ describe("incidents and posture", () => {
     expect((await call("list_incidents", { severity: ["Hgih"] })).failed).toBe(true);
   });
 
-  it("explain a missing region instead of showing nothing", async () => {
-    const { call, searches } = await connect("");
-    expect(await call("list_incidents")).toMatchObject({ failed: true, text: expect.stringContaining("SCM_REGION") });
+  it("detect the region from the SCM instance, not from another app", async () => {
+    const { call, searches } = await connect("", [{ app_id: "dlp", region: "americas" }, { app_id: "strata_cloud_manager", region: "UK" }]);
+    expect(JSON.parse((await call("list_incidents")).text)).toMatchObject({ region: "uk", total: 2 });
+    expect(searches).toMatchObject([{ options: { headers: { "X-PANW-Region": "uk" } } }]);
+  });
+
+  it.each([
+    ["no SCM instance", [{ app_id: "dlp", region: "americas" }]],
+    ["two regions", [{ app_id: "strata_cloud_manager", region: "uk" }, { app_id: "strata_cloud_manager", region: "de" }]],
+    ["no region", [{ app_id: "strata_cloud_manager" }]],
+    ["an invalid region", [{ app_id: "strata_cloud_manager", region: "de.example.com/" }]],
+    ["an unknown format", { data: [] }],
+  ])("explain %s instead of showing nothing", async (_, instances) => {
+    const { call, searches } = await connect("", instances);
+    expect(await call("list_incidents")).toMatchObject({ failed: true, text: expect.stringContaining("Set SCM_REGION") });
     expect(searches).toEqual([]);
   });
 
