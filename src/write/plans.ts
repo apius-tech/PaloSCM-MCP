@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { openSync } from "node:fs";
 import { WriteStream } from "node:tty";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 import type { Item, ScmClient } from "../api/client.js";
 import { ApiError } from "../api/transport.js";
 import type { ScmWriter } from "./writer.js";
@@ -212,7 +213,10 @@ export class Plans {
           // No fields on purpose: a checkbox next to Accept made people accept without ticking it.
           { message, requestedSchema: { type: "object", properties: {} } },
           { timeout: ANSWER_MS },
-        );
+        ).catch((error: unknown) => {
+          if (!(error instanceof McpError) || error.code !== ErrorCode.RequestTimeout) throw error;
+          throw new Error("Nobody answered the approval dialog in time. Nothing was changed. Don't try again unless the user asks for it.");
+        });
         if (answer.action !== "accept") {
           const what = answer.action === "decline" ? "declined the change" : "closed the dialog without answering";
           throw new Error(`The user ${what}. Nothing was changed. Don't try again unless the user asks for it.`);

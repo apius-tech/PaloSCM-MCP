@@ -1,5 +1,10 @@
 # Changelog
 
+## 4.4.1
+
+- Setup help and README follow the Claude app, where chat and Cowork are now one: use the extension there and the plugin in Claude Code.
+- An approval dialog that nobody answers for 10 minutes now says so, and that nothing was changed.
+
 ## 4.4.0
 
 - **Fewer approval dialogs:** in Claude Code's terminal they use the full width of the window, so most changes fit in one. Fields that are "any" are shown together.

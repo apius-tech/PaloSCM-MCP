@@ -22,7 +22,7 @@ The server isn't running here. Ask which app they use:
 
 | App | What to do |
 |---|---|
-| Chat in the Claude desktop app | A plugin's server doesn't run in chat. Download the extension <https://github.com/apius-tech/PaloSCM-MCP/releases/latest/download/apius-palo-scm.mcpb>, double-click it, press **Install** and enter the client ID and secret. |
+| The Claude app on a computer (chat and Cowork) | The plugin's server gets no settings there. Download the extension <https://github.com/apius-tech/PaloSCM-MCP/releases/latest/download/apius-palo-scm.mcpb>, double-click it, press **Install** and enter the client ID and secret. Node.js is not needed. If installing is blocked, an administrator of the Team or Enterprise plan has to allow it. |
 | Claude Code | Check that `node --version` is 22.19 or later, that the plugin is enabled in `/plugin`, and the server's status in `/mcp`. |
 | claude.ai in a browser, or mobile | The server runs on a computer, so it isn't available there. Use the desktop app with the extension, or Claude Code. |
 
