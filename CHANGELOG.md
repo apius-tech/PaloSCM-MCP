@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.3.1
+
+- Setup help fits how the server was installed, as an extension or as a plugin.
+- The skill is now called `scm-setup` and also helps where the server isn't running, for example in chat, by pointing to the desktop extension.
+- README: a table shows what to install for which app.
+
 ## 4.3.0
 
 **Guided first use:** say "Help me get started with Palo SCM". `get_started` checks the settings, login, role, region, firewalls, logs and approval dialogs, explains how to fix what is missing, and suggests first questions. Login and settings errors now say what is wrong and what to do.

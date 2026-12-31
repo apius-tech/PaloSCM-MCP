@@ -34,7 +34,7 @@ const manifest = {
     mcp_config: {
       command: "node",
       args: ["${__dirname}/server/index.mjs"],
-      env: Object.fromEntries(Object.entries(FIELDS).map(([field, name]) => [name, `\${user_config.${field}}`])),
+      env: { ...Object.fromEntries(Object.entries(FIELDS).map(([field, name]) => [name, `\${user_config.${field}}`])), SCM_MCP_INSTALL: "extension" },
     },
   },
   tools_generated: true,
