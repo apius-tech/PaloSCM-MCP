@@ -62,7 +62,7 @@ if (tls) {
 }
 await plan("plan_decryption_rule", { action: "create", name: "mcp-smoke-tls", from: rules[0].from, to: rules[0].to, source: ["192.0.2.1"], destination: ["any"], rule_action: "no-decrypt", place: { where: "top" } });
 const [pbf] = (await own("get_rules", { rulebase: "pbf", position: "pre" })).filter((rule) => rule.action);
-if (pbf) await plan("plan_pbf_rule", { action: "update", name: pbf.name, disabled: true });
+if (pbf) await plan("plan_pbf_rule", { action: "update", name: pbf.name, disabled: !pbf.disabled });
 await plan("plan_pbf_rule", { action: "create", name: "mcp-smoke-pbf", from_zones: rules[0].from, source: ["192.0.2.1"], destination: ["any"], forwarding: { egress_interface: "ethernet1/1", next_hop: "192.0.2.254" } });
 await plan("plan_push", { folders: [folder], description: "smoke test, never confirmed" });
 console.log(`\n${failures} failures`);

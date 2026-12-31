@@ -94,12 +94,20 @@ export function rowWidth(client?: { name: string }, entry = process.env.CLAUDE_C
   return Math.min(Math.max((columns() ?? 0) - MARGIN, ROW_WIDTH), MAX_ROW_WIDTH);
 }
 
+/** Opened once: every new stream on a terminal would leave a file descriptor behind. */
+let terminal: (WriteStream & { _refreshSize?: () => void }) | undefined;
+
 function terminalColumns(): number | undefined {
   try {
-    const terminal = new WriteStream(openSync("/dev/tty", "r+"));
-    const { columns } = terminal;
-    terminal.destroy();
-    return columns;
+    if (!terminal) {
+      terminal = new WriteStream(openSync("/dev/tty", "r+"));
+      terminal.on("error", () => {}); // the terminal is gone; the server ends with its client
+      terminal.unref();
+    }
+    // Node updates `columns` by itself only for stdout. Without a current size use the narrow layout.
+    if (!terminal._refreshSize) return undefined;
+    terminal._refreshSize();
+    return terminal.columns;
   } catch {
     return undefined; // no terminal, or Windows
   }
