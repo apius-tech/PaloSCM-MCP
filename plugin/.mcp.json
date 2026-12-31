@@ -9,7 +9,8 @@
         "SCM_CLIENT_ID": "${user_config.client_id}",
         "SCM_CLIENT_SECRET": "${user_config.client_secret}",
         "SCM_SECRET_OP_REF": "${user_config.secret_op_ref}",
-        "SCM_TSG_ID": "${user_config.tenant_id}"
+        "SCM_TSG_ID": "${user_config.tenant_id}",
+        "SCM_MCP_INSTALL": "plugin"
       }
     }
   }

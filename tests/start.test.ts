@@ -18,9 +18,10 @@ interface Setup {
   firewalls?: object[];
   logs?: number;
   dialogs?: boolean;
-  app?: string;
+  install?: string;
 }
-async function start({ env = ENV, login = 200, roles = ["view_only_admin"], firewalls = FIREWALLS, logs = 200, dialogs = true, app = "claude-code" }: Setup = {}) {
+async function start({ env = ENV, login = 200, roles = ["view_only_admin"], firewalls = FIREWALLS, logs = 200, dialogs = true, install = "plugin" }: Setup = {}) {
+  vi.stubEnv("SCM_MCP_INSTALL", install);
   const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
   vi.stubGlobal("fetch", async (input: URL | string) => {
     const url = new URL(String(input));
@@ -32,14 +33,17 @@ async function start({ env = ENV, login = 200, roles = ["view_only_admin"], fire
   });
   const transport = new Transport(() => loadCredentials(env), 0);
   const server = createServer({ client: new ScmClient(transport), writer: new ScmWriter(transport) });
-  const client = new Client({ name: app, version: "1" }, { capabilities: dialogs ? { elicitation: {} } : {} });
+  const client = new Client({ name: "test", version: "1" }, { capabilities: dialogs ? { elicitation: {} } : {} });
   const [a, b] = InMemoryTransport.createLinkedPair();
   await Promise.all([server.connect(a), client.connect(b)]);
   const result = (await client.callTool({ name: "get_started", arguments: {} })) as { isError?: boolean; content: Array<{ text: string }> };
   expect(result.isError).toBeFalsy();
   return { client, answer: JSON.parse(result.content[0].text) };
 }
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+});
 
 describe("get_started", () => {
   it("explains from the beginning when nothing is set up", async () => {
@@ -47,11 +51,11 @@ describe("get_started", () => {
     expect(answer).toMatchObject({ ready: false, problem: expect.stringContaining("client ID") });
     expect(answer.problem).not.toContain("get_started");
     expect(answer.steps[0]).toContain("Identity & Access Management");
-    expect(answer.steps.at(-1)).toContain("/plugin configure");
+    expect(answer.steps.at(-1)).toContain("/plugin");
   });
 
   it("shows only where to correct a failed login, without the secret", async () => {
-    const { answer } = await start({ login: 401, app: "claude-ai" });
+    const { answer } = await start({ login: 401, install: "extension" });
     expect(answer).toMatchObject({ ready: false, problem: expect.stringContaining("doesn't accept") });
     expect(answer.steps).toHaveLength(2);
     expect(answer.steps[1]).toContain("Settings > Extensions");
@@ -89,8 +93,8 @@ describe("get_started", () => {
     expect((await client.listPrompts()).prompts).toMatchObject([{ name: "get-started" }]);
   });
 
-  it("lists every place for an unknown client", () => {
-    expect(whereToConfigure("cursor")).toHaveLength(3);
-    expect(whereToConfigure()).toHaveLength(3);
+  it("lists every place when it is unknown how the server was installed", () => {
+    expect(whereToConfigure("${x}")).toHaveLength(3);
+    expect(whereToConfigure(undefined)).toHaveLength(3);
   });
 });
