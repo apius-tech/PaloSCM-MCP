@@ -33,10 +33,15 @@ const LABELS: Record<string, string> = {
   nat_type: "NAT type",
   category: "URL category",
   disabled: "Disabled",
+  type: "Traffic",
+  enforce_symmetric_return: "Replies return the same way",
   profile_setting: "Security profile",
+  profile: "Decryption profile",
   log_setting: "Log profile",
   log_start: "Log at session start",
   log_end: "Log at session end",
+  log_success: "Log successful handshakes",
+  log_fail: "Log failed handshakes",
 };
 const ORDER = [...new Set(Object.values(LABELS))];
 /** Already in the title, or internal to SCM. An update never changes them. */
@@ -47,6 +52,7 @@ const ADDRESS_KINDS: Record<string, string> = { ip_netmask: "", ip_range: "range
 
 interface Typed {
   kind: string;
+  /** null when `kind` says it all. */
   value: unknown;
 }
 const isTyped = (value: unknown): value is Typed => typeof value === "object" && value !== null && "kind" in value && "value" in value;
@@ -80,6 +86,47 @@ function translation(key: string, value: unknown): unknown {
   return value;
 }
 
+/** Where a PBF rule sends traffic. Null when the shape has parts this doesn't know. */
+function forwarding(action: Item): Typed | null {
+  const { forward, discard, no_pbf } = action as Record<string, Item | undefined>;
+  if (discard && only(action, "discard")) return { kind: "drop the traffic", value: null };
+  if (no_pbf && only(action, "no_pbf")) return { kind: "follow the routing table", value: null };
+  if (!forward || !only(action, "forward") || !only(forward, "egress_interface", "nexthop", "monitor")) return null;
+  const hop = (forward.nexthop ?? {}) as Item;
+  const monitor = (forward.monitor ?? {}) as Item;
+  if (!forward.egress_interface || !only(hop, "ip_address", "fqdn") || !only(monitor, "profile", "disable_if_unreachable", "ip_address")) return null;
+  const part = (kind: string, value: unknown) => (value === undefined ? [] : [{ kind, value } satisfies Typed]);
+  return {
+    kind: "forward through ",
+    value: [
+      forward.egress_interface,
+      ...part("next hop ", hop.ip_address ?? hop.fqdn),
+      ...part("monitored address ", monitor.ip_address),
+      ...part("monitor profile ", monitor.profile),
+      ...part("off when unreachable: ", monitor.disable_if_unreachable),
+    ],
+  };
+}
+
+/** Nested fields of decryption and PBF rules in plain words; anything unknown stays as it is. */
+function ruleField(key: string, value: unknown): [string, unknown] | undefined {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const item = value as Item;
+  if (key === "action") {
+    const shown = forwarding(item);
+    return shown ? [LABELS.action, shown] : undefined;
+  }
+  if (key === "from" && Array.isArray(item.zone) && only(item, "zone")) return [LABELS.from, item.zone];
+  if (key === "from" && Array.isArray(item.interface) && only(item, "interface")) return ["From interface", item.interface];
+  if (key === "enforce_symmetric_return" && only(item, "enabled")) return [LABELS[key], item.enabled];
+  if (key === "type" && item.ssl_forward_proxy && only(item, "ssl_forward_proxy")) return [LABELS.type, { kind: "outgoing (SSL forward proxy)", value: null } satisfies Typed];
+  if (key === "type" && item.ssl_inbound_inspection && only(item, "ssl_inbound_inspection")) {
+    const inbound = item.ssl_inbound_inspection as Item;
+    if (only(inbound, "certificates")) return [LABELS.type, { kind: "to own servers, certificates ", value: inbound.certificates } satisfies Typed];
+  }
+  return undefined;
+}
+
 function view(item: Item): View {
   const entries = Object.entries(item)
     .filter(([key, value]) => !HIDDEN.has(key) && value !== undefined)
@@ -95,6 +142,8 @@ function view(item: Item): View {
     })
     .map(([key, value]): [string, unknown] => {
       if (key in ADDRESS_KINDS) return [LABELS[key], { kind: ADDRESS_KINDS[key], value } satisfies Typed];
+      const nested = ruleField(key, value);
+      if (nested) return nested;
       if (key.endsWith("translation")) return [LABELS[key] ?? key, translation(key, value)];
       const group = (value as { group?: unknown } | null)?.group;
       return [LABELS[key] ?? key, key === "profile_setting" && Array.isArray(group) ? group : value];
@@ -106,7 +155,7 @@ function view(item: Item): View {
 function show(value: unknown): string {
   if (value === undefined) return "none";
   if (typeof value === "boolean") return value ? "yes" : "no";
-  if (isTyped(value)) return value.kind + show(value.value);
+  if (isTyped(value)) return value.kind + (value.value === null ? "" : show(value.value));
   if (Array.isArray(value)) return value.length ? value.map(show).join(", ") : "none";
   // Quote free text so it can't pass for another part of the approval dialog.
   return typeof value === "string" && (/^[\w.:/$-]+$/.test(value) || /^[\d,-]+$/.test(value)) ? value : JSON.stringify(value);

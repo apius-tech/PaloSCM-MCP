@@ -1,15 +1,16 @@
+import { isIP } from "node:net";
 import { z } from "zod";
 import type { Item } from "../api/client.js";
 import type { PendingChange } from "../api/pending.js";
 import { isHuge, parseAddress } from "../api/ip.js";
 import { countPorts, isWide } from "../api/ports.js";
-import { NETWORK, OBJECTS, RULEBASES } from "../api/resources.js";
-import { fetchRules } from "../api/rules.js";
+import { IDENTITY, NETWORK, OBJECTS, RULEBASES, SECURITY_PROFILES } from "../api/resources.js";
+import { fetchRules, type Rulebase } from "../api/rules.js";
 import { rulesUsing, withParentGroups } from "../tools/search.js";
 import { registerTool, type Context } from "../tools/shared.js";
 import { describe, diff } from "./diff.js";
 import type { Change, Draft, Plans } from "./plans.js";
-import type { Placement, Resource } from "./writer.js";
+import type { Movable, Placement, Resource } from "./writer.js";
 
 const PATHS: Record<Resource, string> = {
   address: OBJECTS.addresses,
@@ -19,6 +20,8 @@ const PATHS: Record<Resource, string> = {
   tag: OBJECTS.tags,
   "security-rule": RULEBASES.security,
   "nat-rule": RULEBASES.nat,
+  "decryption-rule": RULEBASES.decryption,
+  "pbf-rule": RULEBASES.pbf,
 };
 const LABELS: Record<Resource, string> = {
   address: "address",
@@ -28,8 +31,10 @@ const LABELS: Record<Resource, string> = {
   tag: "tag",
   "security-rule": "security rule",
   "nat-rule": "NAT rule",
+  "decryption-rule": "decryption rule",
+  "pbf-rule": "PBF rule",
 };
-const RULEBASE: Partial<Record<Resource, "security" | "nat">> = { "security-rule": "security", "nat-rule": "nat" };
+const RULEBASE: Partial<Record<Resource, Rulebase>> = { "security-rule": "security", "nat-rule": "nat", "decryption-rule": "decryption", "pbf-rule": "pbf" };
 const isRule = (resource: Resource) => resource in RULEBASE;
 /** Object types that can carry a tag, with the word shown to the user. */
 const TAGGED = { addresses: "address", "address-groups": "address group", services: "service", "service-groups": "service group", "dynamic-user-groups": "dynamic user group" } as const;
@@ -244,7 +249,7 @@ export function registerWriteTools(context: Context, plans: Plans): void {
           const created = await writer.create(resource, body, options.position);
           if (options.place && options.position) {
             try {
-              await writer.moveRule(String(created.id), options.position, options.place);
+              await writer.moveRule(resource as Movable, String(created.id), options.position, options.place);
             } catch (error) {
               throw new Error(`The rule was created, but not moved to its place: ${error instanceof Error ? error.message : error}`);
             }
@@ -257,6 +262,10 @@ export function registerWriteTools(context: Context, plans: Plans): void {
     // `current` is what `fields` were derived from. Reading it again here could hide someone else's edit in between.
     const item = options.current ?? (await own(resource, wanted, target)).item;
     const id = String(item.id);
+    // SCM lists its own built-in entries of these rulebases with nothing but a name.
+    if ((resource === "decryption-rule" || resource === "pbf-rule") && item.action === undefined) {
+      throw new Error(`SCM doesn't show what "${wanted}" contains, so it can't be changed safely here.`);
+    }
     if (verb === "delete") {
       let leaves: string[] = [];
       if (!isRule(resource)) {
@@ -552,7 +561,7 @@ export function registerWriteTools(context: Context, plans: Plans): void {
       return draft("security-rule", verb, wanted, target, { source_user: ["any"], category: ["any"], log_end: true, ...fields }, {
         warnings: ruleWarnings,
         position,
-        place: place && (await resolvePlacement(place, target, position)),
+        place: place && (await resolvePlacement("security-rule", place, target, position)),
       });
     },
   );
@@ -639,13 +648,181 @@ export function registerWriteTools(context: Context, plans: Plans): void {
     },
   );
 
+  /** Whether a rule covers (almost) every source and destination. */
+  const coversEverything = async (rule: Item, target: string): Promise<boolean> => {
+    const [source, destination] = await Promise.all([openAddresses(rule.source, target), openAddresses(rule.destination, target)]);
+    return (source.open || rule.negate_source === true) && (destination.open || rule.negate_destination === true);
+  };
+  const requireNames = async (kind: string, path: string, values: string[], target: string) => {
+    if (!values.length) return;
+    const known = new Set((await client.list(path, { folder: target })).map((item) => item.name));
+    const unknown = values.filter((value) => !known.has(value));
+    if (unknown.length) throw new Error(`Unknown ${kind} in ${target}: ${unknown.join(", ")}.`);
+  };
+
+  planTool(
+    "plan_decryption_rule",
+    "Plan Decryption Rule Change",
+    "Creates, updates or deletes a decryption rule: which TLS traffic the firewall opens and inspects, or leaves alone. Lists replace the current value. A new rule needs from, to, source, destination and rule_action; it goes to the bottom of its section unless `place` says otherwise.",
+    {
+      action,
+      name,
+      folder,
+      from: names.optional(),
+      to: names.optional(),
+      source: names.optional(),
+      destination: names.optional(),
+      source_user: names.optional(),
+      service: names.optional(),
+      category: names.optional().describe("URL categories"),
+      rule_action: z.enum(["decrypt", "no-decrypt"]).optional(),
+      inbound_certificates: names.optional().describe("For traffic to your own servers: their certificates. Without it the rule is for outgoing traffic (SSL forward proxy)"),
+      profile: z.string().min(1).optional().describe("Decryption profile"),
+      log_setting: z.string().optional().describe("Log forwarding profile"),
+      log_success: z.boolean().optional().describe("Log successful TLS handshakes"),
+      log_fail: z.boolean().optional().describe("Log failed TLS handshakes"),
+      disabled: z.boolean().optional(),
+      description,
+      tag: tags,
+      position: z.enum(["pre", "post"]).default("pre").describe("Section for a new rule"),
+      place: placement.optional().describe("Where to put a new rule"),
+    },
+    async ({ action: verb, name: wanted, folder: input, rule_action, inbound_certificates, position, place, description: text, ...rest }) => {
+      const target = (await container(input)).folder;
+      const fields = defined({
+        ...rest,
+        description: text,
+        action: rule_action,
+        type: inbound_certificates && { ssl_inbound_inspection: { certificates: inbound_certificates } },
+      });
+      if (verb !== "create" && place) throw new Error("Use plan_rule_move to move an existing rule.");
+      if (verb !== "delete") {
+        if (rest.service?.includes("application-default")) throw new Error('A decryption rule needs services or "any", not "application-default".');
+        await requireAddresses([...(rest.source ?? []), ...(rest.destination ?? [])], target);
+        await requireServices(rest.service ?? [], target);
+        await requireZones([...(rest.from ?? []), ...(rest.to ?? [])], target);
+        await requireNames("decryption profile", SECURITY_PROFILES["decryption-profiles"], rest.profile ? [rest.profile] : [], target);
+        await requireNames("certificates", IDENTITY.certificates, inbound_certificates ?? [], target);
+      }
+      const warnings = async (rule: Item): Promise<string[]> => {
+        const active = rule.disabled !== true;
+        const decrypts = active && rule.action === "decrypt";
+        const inbound = (rule.type as Item | undefined)?.ssl_inbound_inspection !== undefined;
+        const categories = Array.isArray(rule.category) ? rule.category : [];
+        const everything = active && (!categories.length || categories.includes("any")) && (await coversEverything(rule, target));
+        return [
+          ...(everything ? [decrypts ? "Very broad: decrypts (almost) all traffic" : "Very broad: exempts (almost) all traffic from decryption"] : []),
+          ...(decrypts && !inbound ? ["Clients must trust the firewall's CA; apps with pinned certificates stop working"] : []),
+          ...(decrypts && !rule.profile ? ["No decryption profile: weak TLS and bad certificates are not blocked"] : []),
+          ...(rule.log_setting ? [] : ["No logs are sent (no log profile)"]),
+        ];
+      };
+      if (verb !== "create") return draft("decryption-rule", verb, wanted, target, fields, { warnings, replaces: inbound_certificates ? ["type"] : [] });
+
+      const missing = ["from", "to", "source", "destination", "action"].filter((key) => fields[key] === undefined);
+      if (missing.length) throw new Error(`A new rule needs: ${missing.map((key) => (key === "action" ? "rule_action" : key)).join(", ")}.`);
+      const defaults = { source_user: ["any"], service: ["any"], category: ["any"], type: { ssl_forward_proxy: {} }, log_fail: true };
+      return draft("decryption-rule", verb, wanted, target, { ...defaults, ...fields }, {
+        warnings,
+        position,
+        place: place && (await resolvePlacement("decryption-rule", place, target, position)),
+      });
+    },
+  );
+
+  planTool(
+    "plan_pbf_rule",
+    "Plan Policy-Based Forwarding Change",
+    "Creates, updates or deletes a policy-based forwarding (PBF) rule, which sends matching traffic to a given interface and next hop instead of following the routing table. Lists replace the current value. A new rule needs from_zones or from_interfaces, source, destination and forwarding; it goes last, and only a person can move it, in the SCM panel.",
+    {
+      action,
+      name,
+      folder,
+      from_zones: names.optional(),
+      from_interfaces: names.optional(),
+      source: names.optional(),
+      destination: names.optional(),
+      source_user: names.optional(),
+      application: names.optional(),
+      service: names.optional(),
+      forwarding: z
+        .union([
+          z.literal("discard"),
+          z.literal("no-pbf"),
+          z.object({
+            egress_interface: z.string().min(1),
+            next_hop: z.string().min(1).optional().describe("IP address or domain name"),
+            monitor_ip: z.string().optional().describe("Address to ping; default: the next hop"),
+            monitor_profile: z.string().min(1).optional(),
+            disable_if_unreachable: z.boolean().optional().describe("Fall back to the routing table while the monitored address doesn't answer"),
+          }),
+        ])
+        .optional()
+        .describe('"discard" drops the traffic; "no-pbf" leaves it to the routing table'),
+      symmetric_return: z.boolean().optional().describe("Send replies back through the interface the traffic came from"),
+      disabled: z.boolean().optional(),
+      description,
+      tag: tags,
+    },
+    async ({ action: verb, name: wanted, folder: input, from_zones, from_interfaces, forwarding, symmetric_return, description: text, ...rest }) => {
+      const target = (await container(input)).folder;
+      if (from_zones && from_interfaces) throw new Error("Give from_zones or from_interfaces, not both.");
+      let forward: Item | undefined;
+      if (typeof forwarding === "object") {
+        const { egress_interface, next_hop, monitor_ip, monitor_profile, disable_if_unreachable } = forwarding;
+        for (const ip of [monitor_ip, next_hop && /^[\d.:]+$/.test(next_hop) ? next_hop : undefined]) {
+          if (ip !== undefined && !isIP(ip)) throw new Error(`"${ip}" is not a valid IP address.`);
+        }
+        const monitor = defined({ profile: monitor_profile, disable_if_unreachable, ip_address: monitor_ip });
+        forward = defined({
+          egress_interface,
+          nexthop: next_hop && (isIP(next_hop) ? { ip_address: next_hop } : { fqdn: next_hop }),
+          monitor: Object.keys(monitor).length ? monitor : undefined,
+        });
+      }
+      const fields = defined({
+        ...rest,
+        description: text,
+        from: from_zones ? { zone: from_zones } : from_interfaces ? { interface: from_interfaces } : undefined,
+        action: forward ? { forward } : forwarding === "discard" ? { discard: {} } : forwarding === "no-pbf" ? { no_pbf: {} } : undefined,
+      });
+      if (verb !== "delete") {
+        if (rest.service?.includes("application-default")) throw new Error('A PBF rule needs services or "any", not "application-default".');
+        await requireAddresses([...(rest.source ?? []), ...(rest.destination ?? [])], target);
+        await requireServices(rest.service ?? [], target);
+        await requireZones(from_zones ?? [], target);
+      }
+      const warnings = async (rule: Item): Promise<string[]> => {
+        const to = rule.action as { forward?: { monitor?: Item }; discard?: unknown } | undefined;
+        const acts = rule.disabled !== true && (to?.forward !== undefined || to?.discard !== undefined);
+        return [
+          ...(acts && (await coversEverything(rule, target)) ? [`Very broad: ${to?.discard !== undefined ? "drops" : "redirects"} (almost) all traffic from these zones or interfaces`] : []),
+          ...(rule.disabled !== true && to?.forward ? ["Bypasses the routing table for matching traffic"] : []),
+          ...(rule.disabled !== true && to?.forward && to.forward.monitor?.disable_if_unreachable !== true ? ["Stays in effect when the next hop is down"] : []),
+          ...(verb === "create" ? ["Goes last. If a broader rule is above it, move it in SCM"] : []),
+        ];
+      };
+      if (verb === "create") {
+        const missing = ["from", "source", "destination", "action"].filter((key) => fields[key] === undefined);
+        const shown: Record<string, string> = { from: "from_zones or from_interfaces", action: "forwarding" };
+        if (missing.length) throw new Error(`A new rule needs: ${missing.map((key) => shown[key] ?? key).join(", ")}.`);
+        if (symmetric_return !== undefined) fields.enforce_symmetric_return = { enabled: symmetric_return };
+        return draft("pbf-rule", verb, wanted, target, { source_user: ["any"], application: ["any"], service: ["any"], ...fields }, { warnings });
+      }
+      // The rule may have its own list of next hops for replies, which has to stay.
+      const current = verb === "update" && symmetric_return !== undefined ? (await own("pbf-rule", wanted, target)).item : undefined;
+      if (current) fields.enforce_symmetric_return = { ...(current.enforce_symmetric_return as Item | undefined), enabled: symmetric_return };
+      return draft("pbf-rule", verb, wanted, target, fields, { warnings, current });
+    },
+  );
+
   const placementNames = new Map<string, string>();
   const placementText = ({ destination, destination_rule }: Placement) =>
     ({ top: "top of the section", bottom: "bottom of the section", before: "before rule", after: "after rule" })[destination] +
     (destination_rule ? ` ${JSON.stringify(placementNames.get(destination_rule))}` : "");
-  const resolvePlacement = async ({ where, rule }: z.infer<typeof placement>, target: string, position: string): Promise<Placement> => {
+  const resolvePlacement = async (resource: Movable, { where, rule }: z.infer<typeof placement>, target: string, position: string): Promise<Placement> => {
     if (rule === undefined) return { destination: where };
-    const reference = await own("security-rule", rule, target);
+    const reference = await own(resource, rule, target);
     if (reference.position !== position) throw new Error(`"${rule}" is in the ${reference.position} section, not ${position}.`);
     placementNames.set(String(reference.item.id), rule);
     return { destination: where, destination_rule: String(reference.item.id) };
@@ -654,16 +831,17 @@ export function registerWriteTools(context: Context, plans: Plans): void {
   planTool(
     "plan_rule_move",
     "Plan Rule Move",
-    "Moves a security rule within its section (pre or post) of the folder. The first matching rule wins, so check with get_rules what the move overtakes.",
-    { name: z.string().min(1), folder, place: placement },
-    async ({ name: wanted, folder: input, place }) => {
+    "Moves a security or decryption rule within its section (pre or post) of the folder. The first matching rule wins, so check with get_rules what the move overtakes.",
+    { rulebase: z.enum(["security", "decryption"]).default("security"), name: z.string().min(1), folder, place: placement },
+    async ({ rulebase, name: wanted, folder: input, place }) => {
+      const resource: Movable = `${rulebase}-rule`;
       const target = (await container(input)).folder;
       if (place.rule === wanted) throw new Error("A rule can't be moved relative to itself.");
-      const { item, position } = await own("security-rule", wanted, target);
-      const resolved = await resolvePlacement(place, target, position ?? "pre");
-      const order = async () => (await fetchRules(client, "security", { folder: target })).filter((rule) => rule.folder === target).map((rule) => rule.id);
+      const { item, position } = await own(resource, wanted, target);
+      const resolved = await resolvePlacement(resource, place, target, position ?? "pre");
+      const order = async () => (await fetchRules(client, rulebase, { folder: target })).filter((rule) => rule.folder === target).map((rule) => rule.id);
       const before = await order();
-      const title = `Move security rule ${JSON.stringify(wanted)} in ${target}`;
+      const title = `Move ${LABELS[resource]} ${JSON.stringify(wanted)} in ${target}`;
       return {
         title,
         folder: target,
@@ -671,10 +849,10 @@ export function registerWriteTools(context: Context, plans: Plans): void {
         impact: [await reach(target), NOT_LIVE],
         warnings: ["The first matching rule wins"],
         verify: async () => {
-          await unchanged("security-rule", item)();
+          await unchanged(resource, item)();
           if (JSON.stringify(await order()) !== JSON.stringify(before)) throw new Error("Rule order changed after the plan was made. Nothing was changed; create a new plan.");
         },
-        run: (writer) => writer.moveRule(String(item.id), position ?? "pre", resolved),
+        run: (writer) => writer.moveRule(resource, String(item.id), position ?? "pre", resolved),
       };
     },
   );

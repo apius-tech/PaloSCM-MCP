@@ -1,6 +1,6 @@
 ---
 name: scm-change-workflow
-description: Safe workflow for changing Palo Alto Networks firewalls in Strata Cloud Manager. Use whenever the user asks to add, edit, move, disable or delete addresses, address groups, services, service groups, tags, security rules or NAT rules in SCM, or to push configuration.
+description: Safe workflow for changing Palo Alto Networks firewalls in Strata Cloud Manager. Use whenever the user asks to add, edit, move, disable or delete addresses, address groups, services, service groups, tags, or security, NAT, decryption or policy-based forwarding rules in SCM, or to push configuration.
 ---
 
 # Changing configuration in SCM

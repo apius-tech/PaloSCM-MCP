@@ -7,7 +7,7 @@ import { Transport } from "../src/api/transport.js";
 import { createServer } from "../src/server.js";
 import { pushResult } from "../src/tools/operations.js";
 import { describe as describeItem } from "../src/write/diff.js";
-import { confirmationPages } from "../src/write/plans.js";
+import { confirmationPages, rowWidth } from "../src/write/plans.js";
 import { isHuge, parseAddress } from "../src/api/ip.js";
 import { countPorts } from "../src/api/ports.js";
 import { ScmWriter } from "../src/write/writer.js";
@@ -17,6 +17,8 @@ const ADDRESSES = "/config/objects/v1/addresses";
 const GROUPS = "/config/objects/v1/address-groups";
 const RULES = "/config/security/v1/security-rules";
 const NAT = "/config/network/v1/nat-rules";
+const DECRYPTION = "/config/security/v1/decryption-rules";
+const PBF = "/config/network/v1/pbf-rules";
 
 function fakeScm() {
   const rule = (n: number, name: string, extra: Item = {}): Item => ({
@@ -321,6 +323,125 @@ describe("rules", () => {
     const { id: _id, ...before } = db[RULES][0];
     await planAndApply("plan_security_rule", { action: "update", name: "r1", folder: "HQ-FW", disabled: true });
     expect(writes[0].body).toEqual({ ...before, disabled: true });
+  });
+});
+
+describe("dialog width", () => {
+  it("uses the whole terminal, but only Claude Code's own", () => {
+    const measured = (columns?: number, name = "claude-code", entry = "cli") => rowWidth({ name }, entry, () => columns);
+    expect([measured(160), measured(80), measured(40), measured(undefined), measured(900)]).toEqual([152, 72, 72, 72, 200]);
+    expect(measured(160, "claude-code", "claude-desktop")).toBe(72);
+    expect(measured(160, "other")).toBe(72);
+  });
+
+  it("puts a whole new rule on one page of a wide terminal", () => {
+    const changes = [
+      "Description: \"Exempt banking\"", "Action: no-decrypt", "From zone: LAN", "Source: any", "Users: any", "To zone: INTERNET", "Destination: any",
+      "Service: any", "URL category: financial-services, health-and-medicine", "Traffic: outgoing (SSL forward proxy)", "Log failed handshakes: yes", "Section: pre-rules",
+    ]; // prettier-ignore
+    const rule = { title: "Create decryption rule \"banking\" in HQ", warnings: ["No logs are sent (no log profile)"], impact: ["Firewalls: FW-A, FW-B"], changes, run: async () => null };
+    const pages = confirmationPages(rule, 172);
+    expect(pages).toHaveLength(1);
+    expect(pages[0].split("\n")).toHaveLength(3);
+    for (const row of pages[0].split("\n")) expect(row.length).toBeLessThanOrEqual(172);
+    for (const part of ["Source: any", "Destination: any", "Any: users, service", "Section: pre-rules"]) expect(pages[0]).toContain(part);
+    expect(confirmationPages(rule).length).toBeGreaterThan(1);
+  });
+
+  it("never hides that a value changes to any", () => {
+    const [page] = confirmationPages({ title: "Update x", warnings: [], impact: [], changes: ["Service: web → any", "Users: any", "URL category: any"], run: async () => null });
+    expect(page).toContain("Service: web → any");
+    expect(page).toContain("Any: users, URL category");
+  });
+});
+
+describe("decryption and PBF rules", () => {
+  const folder = "HQ-FW";
+  const rule = (n: number, name: string): Item => ({
+    id: uuid(n), name, folder, from: ["LAN"], to: ["WAN"], source: ["any"], destination: ["any"], source_user: ["any"], service: ["any"],
+    category: ["high-risk"], action: "decrypt", type: { ssl_forward_proxy: {} }, profile: "best", log_setting: "CDL", source_hip: ["any"],
+  }); // prettier-ignore
+  const forward: Item = {
+    id: uuid(33), name: "vpn", folder, from: { zone: ["LAN"] }, source: ["any"], destination: ["web"], source_user: ["any"], application: ["any"], service: ["any"],
+    action: { forward: { egress_interface: "tunnel.1", nexthop: { ip_address: "192.0.2.1" } } },
+    enforce_symmetric_return: { enabled: false, nexthop_address_list: [{ name: "192.0.2.7" }] },
+  }; // prettier-ignore
+  const start = async (answer?: Answer) => {
+    const session = await connect(answer);
+    session.db[DECRYPTION] = [rule(30, "d1"), rule(31, "d2"), { id: uuid(32), name: "builtin", folder }];
+    session.db[PBF] = [structuredClone(forward)];
+    session.db["/config/security/v1/decryption-profiles"] = [{ name: "best" }];
+    session.db["/config/identity/v1/certificates"] = [{ name: "www-cert" }];
+    return session;
+  };
+  const words = (prompts: string[]) => prompts.join(" ").replace(/▶ \[[^\]]*\]/g, " ").replace(/[\s↳]+/g, " ");
+  const basics = { action: "create", name: "new", folder, source: ["any"], destination: ["any"] };
+
+  it("creates a decryption rule in its place and says what it means", async () => {
+    const { planAndApply, prompts, writes } = await start(YES);
+    await planAndApply("plan_decryption_rule", { ...basics, from: ["LAN"], to: ["WAN"], rule_action: "decrypt", place: { where: "before", rule: "d2" } });
+    expect(writes).toMatchObject([
+      { method: "POST", path: DECRYPTION, query: "?position=pre", body: { action: "decrypt", type: { ssl_forward_proxy: {} }, category: ["any"], service: ["any"], source_user: ["any"] } },
+      { method: "POST", path: `${DECRYPTION}/${uuid(99)}:move`, body: { destination: "before", destination_rule: uuid(31), rulebase: "pre" } },
+    ]);
+    const shown = words(prompts);
+    for (const part of ["Traffic: outgoing (SSL forward proxy)", "Very broad: decrypts", "trust the firewall's CA", "No decryption profile", "No logs are sent"]) expect(shown).toContain(part);
+  });
+
+  it("keeps everything else when it updates a decryption rule", async () => {
+    const { planAndApply, prompts, writes } = await start(YES);
+    await planAndApply("plan_decryption_rule", { action: "update", name: "d1", folder, inbound_certificates: ["www-cert"] });
+    const { id: _id, ...kept } = rule(30, "d1");
+    expect(writes[0].body).toEqual({ ...kept, type: { ssl_inbound_inspection: { certificates: ["www-cert"] } } });
+    expect(words(prompts)).toContain("outgoing (SSL forward proxy) → to own servers, certificates www-cert");
+  });
+
+  it("moves a decryption rule and deletes one", async () => {
+    const { planAndApply, writes } = await start(YES);
+    await planAndApply("plan_rule_move", { rulebase: "decryption", name: "d2", folder, place: { where: "top" } });
+    await planAndApply("plan_decryption_rule", { action: "delete", name: "d1", folder });
+    expect(writes).toMatchObject([{ path: `${DECRYPTION}/${uuid(31)}:move`, body: { destination: "top", rulebase: "pre" } }, { method: "DELETE", path: `${DECRYPTION}/${uuid(30)}` }]);
+  });
+
+  it("creates a PBF rule and shows where traffic goes", async () => {
+    const { planAndApply, prompts, writes } = await start(YES);
+    const forwarding = { egress_interface: "ae1", next_hop: "192.0.2.9", monitor_profile: "default", disable_if_unreachable: true };
+    await planAndApply("plan_pbf_rule", { ...basics, from_zones: ["LAN"], forwarding, symmetric_return: true });
+    expect(writes).toHaveLength(1);
+    expect(writes[0].body).toEqual({
+      name: "new", folder, from: { zone: ["LAN"] }, source: ["any"], destination: ["any"], source_user: ["any"], application: ["any"], service: ["any"],
+      action: { forward: { egress_interface: "ae1", nexthop: { ip_address: "192.0.2.9" }, monitor: { profile: "default", disable_if_unreachable: true } } },
+      enforce_symmetric_return: { enabled: true },
+    }); // prettier-ignore
+    const shown = words(prompts);
+    for (const part of ["From zone: LAN", "forward through ae1, next hop 192.0.2.9, monitor profile default, off when unreachable: yes", "Very broad: redirects", "Bypasses the routing table", "Goes last"]) expect(shown).toContain(part);
+    expect(shown).not.toContain("next hop is down");
+  });
+
+  it("keeps the reply next hops when it updates a PBF rule", async () => {
+    const { planAndApply, prompts, writes } = await start(YES);
+    await planAndApply("plan_pbf_rule", { action: "update", name: "vpn", folder, symmetric_return: true, forwarding: "discard", from_interfaces: ["ae2"] });
+    const { id: _id, ...kept } = forward;
+    expect(writes[0].body).toEqual({ ...kept, from: { interface: ["ae2"] }, action: { discard: {} }, enforce_symmetric_return: { enabled: true, nexthop_address_list: [{ name: "192.0.2.7" }] } });
+    expect(words(prompts)).toContain("forward through tunnel.1, next hop 192.0.2.1 → drop the traffic");
+  });
+
+  it.each([
+    ["plan_decryption_rule", { ...basics, from: ["LAN"], to: ["WAN"] }, "rule_action"],
+    ["plan_decryption_rule", { action: "update", name: "d1", folder, profile: "nope" }, "nope"],
+    ["plan_decryption_rule", { action: "update", name: "d1", folder, inbound_certificates: ["gone"] }, "gone"],
+    ["plan_decryption_rule", { action: "update", name: "d1", folder, service: ["application-default"] }, "application-default"],
+    ["plan_decryption_rule", { action: "update", name: "d1", folder, place: { where: "top" } }, "plan_rule_move"],
+    ["plan_decryption_rule", { action: "update", name: "builtin", folder, disabled: true }, "can't be changed safely"],
+    ["plan_pbf_rule", { ...basics }, "from_zones or from_interfaces, forwarding"],
+    ["plan_pbf_rule", { action: "update", name: "vpn", folder, from_zones: ["LAN"], from_interfaces: ["ae1"] }, "not both"],
+    ["plan_pbf_rule", { action: "update", name: "vpn", folder, from_zones: ["LAMN"] }, "LAMN"],
+    ["plan_pbf_rule", { action: "update", name: "vpn", folder, forwarding: { egress_interface: "ae1", next_hop: "192.0.2.300" } }, "192.0.2.300"],
+    ["plan_rule_move", { rulebase: "pbf", name: "vpn", folder, place: { where: "top" } }, "rulebase"],
+  ])("%s refuses %j", async (tool, args, reason) => {
+    const { call, writes } = await start(YES);
+    expect(await call(tool, args)).toMatchObject({ failed: true, text: expect.stringContaining(reason) });
+    expect(writes).toEqual([]);
   });
 });
 
