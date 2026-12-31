@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { ElicitRequestFormParams } from "@modelcontextprotocol/sdk/types.js";
 import type { Item, ScmClient } from "../api/client.js";
 import { ApiError } from "../api/transport.js";
 import type { ScmWriter } from "./writer.js";
@@ -37,6 +38,10 @@ export interface Change {
 const ROWS = 3;
 const ROW_WIDTH = 72;
 const MAX_PAGES = 12;
+// Its terminal version shows the description of a form field in full, so there one dialog can hold
+// a whole change. Other clients may hide descriptions, so they get pages. See scripts/try-dialog.sh.
+const FORM_ROWS = 20;
+const FORM_SINCE = [2, 1, 358];
 
 /** Terminal columns, counting anything that might be drawn double-width (CJK, emoji, symbols) as two. */
 const width = (text: string) => [...text].reduce((sum, char) => sum + (char.codePointAt(0)! >= 0x1100 ? 2 : 1), 0);
@@ -48,13 +53,13 @@ const COUNTER = "▶";
 const CONTINUED = "↳ ";
 
 /** Lays facts out in rows, breaking at spaces. The first row of each page leaves `reserved` columns for the counter. */
-function layout(facts: string[], reserved: number): string[] {
+function layout(facts: string[], reserved: number, share = true): string[] {
   const rows: string[] = [];
   const room = () => ROW_WIDTH - ((rows.length - 1) % ROWS === 0 ? reserved : 0);
   const fits = (text: string) => width(rows.at(-1)! + text) <= room();
   for (const [index, fact] of facts.entries()) {
     // Short facts share a row to keep the number of pages down; the title stays on its own.
-    if (index > 1 && fits(SEPARATOR + fact)) {
+    if (share && index > 1 && fits(SEPARATOR + fact)) {
       rows[rows.length - 1] += SEPARATOR + fact;
       continue;
     }
@@ -70,12 +75,13 @@ function layout(facts: string[], reserved: number): string[] {
   return rows.map((row) => row.trimEnd());
 }
 
+const safe = (text: string) => text.replace(/\s*[\r\n\u2028\u2029]+\s*/g, " ⏎ ").replace(/[\p{Cc}\p{Cf}▶↳]/gu, "");
+
 /**
  * What the user approves, cut into pages that are shown in full. Built only from the plan,
  * never from what the model says about it. Warnings and affected firewalls come first.
  */
 export function confirmationPages({ title, changes, impact, warnings, tooLarge }: Draft): string[] {
-  const safe = (text: string) => text.replace(/\s*[\r\n\u2028\u2029]+\s*/g, " ⏎ ").replace(/[\p{Cc}\p{Cf}▶↳]/gu, "");
   const facts = [safe(title), ...warnings.map((line) => `⚠️ ${safe(line)}`), ...impact.map(safe), ...changes.map(safe)];
 
   const single = layout(facts, 0);
@@ -88,6 +94,41 @@ export function confirmationPages({ title, changes, impact, warnings, tooLarge }
     const step = index === count - 1 ? "OK = APPLY" : "OK = next";
     return `${COUNTER} [${index + 1}/${count}, ${step}] ${rows.slice(index * ROWS, (index + 1) * ROWS).join("\n")}`;
   });
+}
+
+export interface Dialog {
+  message: string;
+  /** Shown in full below the message, as a form field that is already filled in. */
+  field?: { title: string; description: string; value: string };
+}
+
+/** The same facts in one dialog, one per row. Only a very long change takes more dialogs. */
+export function confirmationForms(draft: Draft): Dialog[] {
+  const { title, changes, impact, warnings } = draft;
+  const heading = layout([safe(title)], 0);
+  const rows = layout([...warnings.map((line) => `⚠️ ${safe(line)}`), ...impact.map(safe), ...changes.map(safe)], 0, false);
+  const count = Math.ceil(rows.length / FORM_ROWS);
+  // Pages also cover the extremes: a change that fits one message, a title that doesn't, and one that is too large.
+  if (heading.length + rows.length <= ROWS || heading.length > ROWS || count > MAX_PAGES) return confirmationPages(draft).map((message) => ({ message }));
+  return Array.from({ length: count }, (_, index) => ({
+    message: heading.join("\n"),
+    field: {
+      title: count > 1 ? `Change, part ${index + 1} of ${count}` : "Change",
+      description: rows.slice(index * FORM_ROWS, (index + 1) * FORM_ROWS).join("\n"),
+      value: index === count - 1 ? "apply" : "show the next part",
+    },
+  }));
+}
+
+/** Whether this is a client known to show field descriptions in full. */
+export function showsForms(client?: { name: string; version: string }, entry = process.env.CLAUDE_CODE_ENTRYPOINT): boolean {
+  if (client?.name !== "claude-code" || entry !== "cli") return false;
+  const version = client.version.split(".").map(Number);
+  for (const [index, wanted] of FORM_SINCE.entries()) {
+    const part = version[index] ?? 0;
+    if (part !== wanted) return part > wanted;
+  }
+  return true;
 }
 
 /** Holds planned changes and runs them only after the user confirms in the client's own dialog. */
@@ -132,8 +173,12 @@ export class Plans {
     }
   }
 
+  private dialogs(draft: Draft): Dialog[] {
+    return showsForms(this.server.server.getClientVersion()) ? confirmationForms(draft) : confirmationPages(draft).map((message) => ({ message }));
+  }
+
   add(draft: Draft) {
-    confirmationPages(draft); // refuse a plan nobody could review
+    this.dialogs(draft); // refuse a plan nobody could review
     const id = randomUUID();
     this.plans.set(id, { ...draft, expiresAt: Date.now() + LIFETIME_MS });
     const { title, changes, impact, warnings } = draft;
@@ -160,12 +205,14 @@ export class Plans {
     }
     this.asking = true;
     try {
-      for (const message of confirmationPages(plan)) {
-        const answer = await this.server.server.elicitInput(
-          // No fields on purpose: a checkbox next to Accept made people accept without ticking it.
-          { message, requestedSchema: { type: "object", properties: {} } },
-          { timeout: ANSWER_MS },
-        );
+      for (const { message, field } of this.dialogs(plan)) {
+        // Nothing to fill in: a checkbox next to Accept made people accept without ticking it.
+        const properties: ElicitRequestFormParams["requestedSchema"]["properties"] = {};
+        if (field) properties.change = { type: "string", title: field.title, description: field.description, enum: [field.value], default: field.value };
+        const answer = await this.server.server.elicitInput({ message, requestedSchema: { type: "object", properties } }, { timeout: ANSWER_MS });
+        if (answer.action === "accept" && field && answer.content?.change !== field.value) {
+          throw new Error("The user emptied the field in the dialog, so it is unclear whether they agree. Nothing was changed. Don't try again unless the user asks for it.");
+        }
         if (answer.action !== "accept") {
           const what = answer.action === "decline" ? "declined the change" : "closed the dialog without answering";
           throw new Error(`The user ${what}. Nothing was changed. Don't try again unless the user asks for it.`);

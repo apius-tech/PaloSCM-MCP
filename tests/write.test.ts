@@ -7,7 +7,7 @@ import { Transport } from "../src/api/transport.js";
 import { createServer } from "../src/server.js";
 import { pushResult } from "../src/tools/operations.js";
 import { describe as describeItem } from "../src/write/diff.js";
-import { confirmationPages } from "../src/write/plans.js";
+import { confirmationForms, confirmationPages, showsForms } from "../src/write/plans.js";
 import { isHuge, parseAddress } from "../src/api/ip.js";
 import { countPorts } from "../src/api/ports.js";
 import { ScmWriter } from "../src/write/writer.js";
@@ -77,11 +77,11 @@ function fakeScm() {
 type Answer = { action: "accept" | "decline" | "cancel"; content?: Record<string, never> };
 const YES: Answer = { action: "accept", content: {} };
 
-async function connect(answer?: Answer | (() => Answer)) {
+async function connect(answer?: Answer | (() => Answer), app = { name: "test", version: "1" }) {
   const scm = fakeScm();
   const transport = new Transport(async () => ({ tsgId: "1", clientId: "svc@1.iam", clientSecret: "s" }), 0);
   const server = createServer({ client: new ScmClient(transport), region: "de", writer: new ScmWriter(transport) });
-  const client = new Client({ name: "test", version: "1" }, { capabilities: answer ? { elicitation: {} } : {} });
+  const client = new Client(app, { capabilities: answer ? { elicitation: {} } : {} });
   const prompts: string[] = [];
   if (answer) {
     client.setRequestHandler(ElicitRequestSchema, async ({ params }) => {
@@ -323,6 +323,59 @@ describe("rules", () => {
     const { id: _id, ...before } = db[RULES][0];
     await planAndApply("plan_security_rule", { action: "update", name: "r1", folder: "HQ-FW", disabled: true });
     expect(writes[0].body).toEqual({ ...before, disabled: true });
+  });
+});
+
+describe("one dialog for the whole change", () => {
+  const draft = (over: object = {}) => ({ title: "Create x", changes: ["Source: a"], impact: ["Firewalls: FW-A"], warnings: [] as string[], run: async () => null, ...over });
+
+  it("shows every fact on its own row, warnings first", () => {
+    expect(confirmationForms(draft({ warnings: ["broad"], changes: ["Source: a", "Users: any\nAction: allow"] }))).toEqual([
+      { message: "Create x", field: { title: "Change", description: "⚠️ broad\nFirewalls: FW-A\nSource: a\nUsers: any ⏎ Action: allow", value: "apply" } },
+    ]);
+  });
+
+  it("needs no field for a short change", () => {
+    expect(confirmationForms(draft())).toEqual([{ message: "Create x\nFirewalls: FW-A  |  Source: a" }]);
+  });
+
+  it("splits a very long change without losing anything", () => {
+    const changes = Array.from({ length: 30 }, (_, index) => `Field${index}: value`);
+    const forms = confirmationForms(draft({ changes }));
+    expect(forms.map(({ field }) => [field?.title, field?.value])).toEqual([["Change, part 1 of 2", "show the next part"], ["Change, part 2 of 2", "apply"]]);
+    expect(forms.map(({ field }) => field?.description).join("\n").split("\n")).toEqual(["Firewalls: FW-A", ...changes]);
+  });
+
+  it("falls back to pages for a title that doesn't fit, and refuses what is too large", () => {
+    const title = `Update tag "${"n".repeat(300)}"`;
+    expect(confirmationForms(draft({ title }))).toEqual(confirmationPages(draft({ title })).map((message) => ({ message })));
+    expect(() => confirmationForms(draft({ changes: Array.from({ length: 400 }, () => "x".repeat(70)) }))).toThrow("too large");
+  });
+
+  it.each([
+    ["claude-code", "2.1.358", "cli", true],
+    ["claude-code", "2.2.0", "cli", true],
+    ["claude-code", "3.0", "cli", true],
+    ["claude-code", "2.1.357", "cli", false],
+    ["claude-code", "1.9.999", "cli", false],
+    ["claude-code", "unknown", "cli", false],
+    ["claude-code", "2.1.400", "claude-desktop", false],
+    ["other", "9.0.0", "cli", false],
+  ])("is used by %s %s started as %s: %s", (name, version, entry, expected) => {
+    expect(showsForms({ name, version }, entry)).toBe(expected);
+  });
+
+  it.each([
+    [{ change: "apply" }, 1],
+    [{}, 0],
+  ])("applies the change only with the field still filled in: %j", async (content, count) => {
+    vi.stubEnv("CLAUDE_CODE_ENTRYPOINT", "cli");
+    const { planAndApply, writes, prompts } = await connect({ action: "accept", content } as never, { name: "claude-code", version: "2.1.358" });
+    const result = await planAndApply("plan_address", { action: "create", name: "new", folder: "HQ-FW", ip_netmask: "10.0.0.7/32", description: "d", tag: ["t"] });
+    vi.unstubAllEnvs();
+    expect(prompts).toHaveLength(1);
+    expect(writes).toHaveLength(count);
+    expect(result.failed).toBe(count === 0);
   });
 });
 
