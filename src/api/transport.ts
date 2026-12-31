@@ -8,10 +8,17 @@ export const HOSTS = {
 } as const;
 /** One of the numbered hosts behind the SCM web panel, e.g. "panel-3.de". See pending.ts. */
 export type PanelHost = `panel-${number}.${string}`;
-export type Host = keyof typeof HOSTS | PanelHost;
+/** The log API of a region, e.g. "logs-de". See tools/logs.ts. */
+export type LogsHost = `logs-${string}`;
+export type Host = keyof typeof HOSTS | PanelHost | LogsHost;
+
+/** Regions that the log API names differently. */
+const LOG_REGIONS: Record<string, string> = { americas: "us", europe: "eu" };
 
 function origin(host: Host): string {
   if (Object.hasOwn(HOSTS, host)) return HOSTS[host as keyof typeof HOSTS];
+  const [, logs] = /^logs-([a-z]{2,20})$/.exec(host) ?? [];
+  if (logs) return `https://pa-${Object.hasOwn(LOG_REGIONS, logs) ? LOG_REGIONS[logs] : logs}01.api.prismaaccess.com`;
   const [, number, region] = /^panel-(\d{1,2})\.([a-z][a-z-]{0,30})$/.exec(host) ?? [];
   if (!region) throw new Error(`Unknown API host: ${host}`);
   return `https://paas-${number}.prod.${region}.panorama.paloaltonetworks.com`;
@@ -128,6 +135,7 @@ export class Transport {
     let reauthenticated = false;
     for (let attempt = 0; ; attempt++) {
       const token = await this.accessToken();
+      const tenant: Record<string, string> = options.host?.startsWith("logs-") ? { "Prisma-Tenant": (await this.credentials!).tsgId } : {};
       let response: Response;
       let body: string;
       try {
@@ -137,6 +145,7 @@ export class Transport {
           signal: AbortSignal.timeout(options.timeoutMs ?? TIMEOUT_MS),
           headers: {
             ...options.headers,
+            ...tenant,
             Authorization: `Bearer ${token}`,
             Accept: "application/json",
             ...(payload === undefined ? {} : { "Content-Type": "application/json" }),

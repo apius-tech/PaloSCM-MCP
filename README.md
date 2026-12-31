@@ -62,6 +62,7 @@ The server needs a client that can show its approval dialog. Where the app can't
 - "Where is 10.1.2.3 used?"
 - "What are the most important open incidents that aren't best-practice findings?"
 - "Which rules have had no hits for 90 days?"
+- "What was blocked for 10.1.2.3 in the last hour, and by which rule?"
 - "Is every firewall running the latest pushed version?"
 
 ## Tools
@@ -77,6 +78,7 @@ The server needs a client that can show its approval dialog. Where the app can't
 | `get_identity` | authentication, server profiles, certificates |
 | `find_object` | an object by name or IP, with the groups and rules that use it |
 | `get_live_state` | current routes and interface state from the firewall itself (needs a role above View Only) |
+| `get_logs` | traffic, threat, URL, decryption, GlobalProtect, User-ID, authentication, system and config logs from Strata Logging Service, with filters |
 | `get_logging`, `get_sls_forwarding` | where logs go from the firewalls and from Strata Logging Service |
 | `summarize_incidents`, `list_incidents`, `get_incident` | SCM incidents with remediation |
 | `get_zero_hit_rules` | rules without hits (Config Cleanup) |
@@ -103,8 +105,8 @@ With a service account whose role allows changes. SCM refuses them for any other
 ## Privacy
 
 - **No data collection**, telemetry or analytics.
-- **Direct communication only:** requests go from your machine only to `paloaltonetworks.com`: `auth.apps`, `api.strata`, `api.sase` and, for pending changes, the web panel hosts of your region (`paas-<number>.prod.<region>.panorama`).
-- **Your AI provider sees the answers.** Firewall configuration returned by the tools becomes part of the conversation with your model. Known secret fields are masked, but names, addresses and descriptions are not.
+- **Direct communication only:** requests go from your machine only to Palo Alto Networks: `auth.apps`, `api.strata` and `api.sase` at `paloaltonetworks.com`, for pending changes the web panel hosts of your region (`paas-<number>.prod.<region>.panorama.paloaltonetworks.com`), and for logs `pa-<region>01.api.prismaaccess.com`.
+- **Your AI provider sees the answers.** Firewall configuration returned by the tools becomes part of the conversation with your model. Known secret fields are masked, but names, addresses and descriptions are not. Logs show who connected where: user names, addresses, visited domains.
 - **Nothing is stored.** Data and plans live only in memory.
 
 ## Development
