@@ -1,6 +1,6 @@
 {
   "name": "apius-palo-scm",
-  "version": "4.3.1",
+  "version": "4.4.0",
   "displayName": "Palo SCM MCP by Apius",
   "description": "Inspect and manage Palo Alto Networks firewalls in Strata Cloud Manager from Claude: rules, objects, network, incidents, unused and overly broad rules. The service account's role decides what is possible; you approve every change. Runs in Claude Code. For chat in the Claude desktop app use the extension linked in the README. New here? Say \"Help me get started with Palo SCM\".",
   "author": {
