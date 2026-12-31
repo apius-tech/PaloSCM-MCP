@@ -1343,21 +1343,21 @@ var CREATE_ACCOUNT = [
   "Copy the Client ID and Client Secret right away: SCM shows the secret only once.",
   "Assign a role for All Apps & Services. To start safely choose View Only Administrator: then nothing can be changed."
 ];
-var DESKTOP = "Claude desktop app: Settings > Extensions > Palo SCM MCP by Apius > Configure. Enter both values, save, and start a new conversation.";
-var CODE = "Claude Code: type /plugin configure apius-palo-scm@apius-palo-scm, enter both values, then type /reload-plugins.";
+var EXTENSION = "Desktop extension: in the Claude app open Settings > Extensions, select Palo SCM MCP by Apius and configure it. Enter both values, save, and start a new conversation.";
+var PLUGIN = "Claude Code plugin: type /plugin, select Palo SCM MCP by Apius and configure it. Enter both values, then type /reload-plugins.";
 var OTHER = "Other clients: set SCM_CLIENT_ID and SCM_CLIENT_SECRET in the server's configuration and restart it.";
-function whereToConfigure(client) {
-  if (client === "claude-code")
-    return [CODE];
-  if (client && /^claude/i.test(client))
-    return [DESKTOP];
-  return [DESKTOP, CODE, OTHER];
+function whereToConfigure(install = process.env.SCM_MCP_INSTALL) {
+  if (install === "plugin")
+    return [PLUGIN];
+  if (install === "extension")
+    return [EXTENSION];
+  return [EXTENSION, PLUGIN, OTHER];
 }
 var message = (error) => error instanceof Error ? error.message : String(error);
 function registerStartTools(context) {
   const { server, client, region } = context;
   readTool(context, "get_started", "Get Started", "Checks the setup (settings, login, role, region, firewalls, logs, approval dialogs) and says what to do next, with example requests. Use it on first use, when someone asks what this server can do, and when another tool reports missing settings or a failed login.", {}, async () => {
-    const configure = whereToConfigure(server.server.getClientVersion()?.name);
+    const configure = whereToConfigure();
     let roles;
     try {
       roles = await client.roles();
@@ -2470,7 +2470,7 @@ var ScmWriter = class {
 };
 
 // dist/server.js
-var VERSION = "4.3.0";
+var VERSION = "4.3.1";
 function fromEnvironment() {
   const transport = new Transport();
   return {

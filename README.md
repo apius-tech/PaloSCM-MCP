@@ -21,16 +21,22 @@
 
 ### 2. Install
 
-**Claude desktop app:** download [`apius-palo-scm.mcpb`](https://github.com/apius-tech/PaloSCM-MCP/releases/latest/download/apius-palo-scm.mcpb), double-click it, press **Install** and enter the client ID and secret. The secret is kept in the system's secure storage. To update, install the newer file the same way.
+| You use | Install |
+|---|---|
+| Chat in the **Claude desktop app** | the extension: one file, no terminal |
+| **Claude Code**, in a terminal or in the desktop app | the plugin |
+| Another MCP client | [see below](#other-mcp-clients) |
 
-**Claude Code** (needs Node.js 22.19 or later):
+**Extension:** download [`apius-palo-scm.mcpb`](https://github.com/apius-tech/PaloSCM-MCP/releases/latest/download/apius-palo-scm.mcpb), double-click it, press **Install** and enter the client ID and secret. The secret is kept in the system's secure storage. To update, install the newer file the same way.
+
+**Plugin** (needs Node.js 22.19 or later):
 
 ```sh
 claude plugin marketplace add apius-tech/PaloSCM-MCP@claude-plugin
 claude plugin install apius-palo-scm@apius-palo-scm
 ```
 
-Then type `/plugin configure apius-palo-scm@apius-palo-scm` in Claude Code, enter the client ID and secret, and type `/reload-plugins`.
+In Claude Code type `/plugin`, select **Palo SCM MCP by Apius** and configure it: enter the client ID and secret. Then type `/reload-plugins`.
 
 ### 3. Say "Help me get started with Palo SCM"
 
