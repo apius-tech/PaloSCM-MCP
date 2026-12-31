@@ -52,8 +52,16 @@ const drilled = JSON.parse((await call("list_incidents", { code: group.code, sev
 if (drilled.total !== group.count) { failures++; console.log(`FAIL code filter: ${drilled.total} incidents, summary says ${group.count}`); }
 const broad = JSON.parse((await call("list_optimizable_rules", { limit: 1 })).text);
 if (broad.items.length) report(await call("get_rule_recommendations", { rule_id: broad.items[0].id }));
+const [log] = JSON.parse((await call("get_logs", { type: "traffic", limit: 1 })).text).items ?? [];
+if (!log) { failures++; console.log("FAIL no traffic logs in the last hour"); }
+else {
+  const filtered = await call("get_logs", { type: "traffic", location: log.firewall, source_ip: log.source_ip, limit: 20 });
+  report(filtered);
+  const items = filtered.failed ? [] : JSON.parse(filtered.text).items;
+  if (!items.length || items.some((item) => item.firewall !== log.firewall || item.source_ip !== log.source_ip)) { failures++; console.log("FAIL the log filter returned other logs"); }
+}
 const typo = await call("get_objects", { type: "addresses", location: "no-such-folder" });
 if (!typo.failed) { failures++; console.log("FAIL an unknown folder must be an error"); }
-console.log(`${tools.length} tools, ${cases.length + 9} calls, ${failures} failures`);
+console.log(`${tools.length} tools, ${cases.length + 10} calls, ${failures} failures`);
 await client.close();
 process.exit(failures ? 1 : 0);

@@ -59,8 +59,16 @@ export class Locations {
 
   /** Firewalls that inherit configuration from this folder, at any depth. */
   async firewallsUnder(folder: string): Promise<string[]> {
+    return (await this.devicesUnder(folder)).map((device) => String(device.hostname ?? device.name));
+  }
+
+  async serialsUnder(folder: string): Promise<string[]> {
+    return (await this.devicesUnder(folder)).map((device) => String(device.name));
+  }
+
+  private async devicesUnder(folder: string): Promise<Item[]> {
     const [below, { devices }] = await Promise.all([this.subtree(folder), this.load()]);
-    return devices.filter((device) => below.has(String(device.folder))).map((device) => String(device.hostname ?? device.name));
+    return devices.filter((device) => below.has(String(device.folder)));
   }
 
   async resolve(input: string): Promise<Location> {

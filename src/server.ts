@@ -9,6 +9,7 @@ import { registerConfigTools } from "./tools/config.js";
 import { registerIncidentTools } from "./tools/incidents.js";
 import { registerLiveTools } from "./tools/live.js";
 import { registerLoggingTools } from "./tools/logging.js";
+import { registerLogTools } from "./tools/logs.js";
 import { registerOperationsTools } from "./tools/operations.js";
 import { registerPostureTools } from "./tools/posture.js";
 import { registerSearchTools } from "./tools/search.js";
@@ -17,7 +18,7 @@ import { Plans } from "./write/plans.js";
 import { registerWriteTools } from "./write/tools.js";
 import { ScmWriter } from "./write/writer.js";
 
-export const VERSION = "4.1.0";
+export const VERSION = "4.2.0";
 
 interface Settings {
   client: ScmClient;
@@ -47,6 +48,7 @@ export function createServer({ client, region: configured, writer }: Settings = 
   registerLiveTools(context);
   registerIncidentTools(context);
   registerPostureTools(context);
+  registerLogTools(context);
   registerWriteTools(context, new Plans(server, writer));
   return server;
 }

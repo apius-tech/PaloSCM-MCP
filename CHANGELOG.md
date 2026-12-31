@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.2.0
+
+**`get_logs` reads firewall logs** from Strata Logging Service: traffic, threat, URL, decryption, GlobalProtect, User-ID, authentication, system and config, filtered by firewall or folder, time, address or subnet, port, action, severity, user, rule and application. *View Only Administrator* is enough.
+
+It uses the API behind SCM's own Log Viewer at `pa-<region>01.api.prismaaccess.com`. That API is undocumented and may change; the tool then reports an error instead of wrong results.
+
 ## 4.1.0
 
 **Install in the Claude desktop app with a double-click:** every release now has an `apius-palo-scm.mcpb` file that asks only for the client ID and secret. The app doesn't pass plugin settings to a server, so the plugin alone can't start there.

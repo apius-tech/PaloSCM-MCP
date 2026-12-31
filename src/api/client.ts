@@ -14,6 +14,16 @@ const SEARCHES = {
   // These start a show command on a firewall; the answer is read from its job.
   routes: "/operations/v1/jobs/route-table",
   interfaces: "/operations/v1/jobs/device-interfaces",
+  // The API behind the Log Viewer of the web panel. It is undocumented; see tools/logs.ts.
+  "logs-traffic": "/api/sase/v3.0/resource/query/logviewer/firewall_traffic",
+  "logs-threat": "/api/sase/v3.0/resource/query/logviewer/firewall_threat",
+  "logs-url": "/api/sase/v3.0/resource/query/logviewer/firewall_url",
+  "logs-decryption": "/api/sase/v3.0/resource/query/logviewer/firewall_decryption",
+  "logs-globalprotect": "/api/sase/v3.0/resource/query/logviewer/firewall_globalprotect",
+  "logs-userid": "/api/sase/v3.0/resource/query/logviewer/firewall_userid",
+  "logs-auth": "/api/sase/v3.0/resource/query/logviewer/firewall_auth",
+  "logs-system": "/api/sase/v3.0/resource/query/logviewer/log_system",
+  "logs-config": "/api/sase/v3.0/resource/query/logviewer/log_config",
 } as const;
 
 /**
