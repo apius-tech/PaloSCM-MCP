@@ -8,34 +8,45 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 
 // dist/config.js
 import { execFile } from "node:child_process";
+import { delimiter } from "node:path";
 import { promisify } from "node:util";
 var run = promisify(execFile);
-function loadRegion(env = process.env) {
-  const region = env.SCM_REGION?.trim().toLowerCase();
+function setting(env, name2) {
+  const value = env[name2]?.trim() ?? "";
+  return /^\$\{[^}]*\}$/.test(value) ? "" : value;
+}
+function parseRegion(value) {
+  const region = value.trim().toLowerCase();
   if (!region)
     return void 0;
   if (!/^[a-z][a-z-]*$/.test(region))
     throw new Error("SCM_REGION must be a region name such as de or americas.");
   return region;
 }
+function loadRegion(env = process.env) {
+  return parseRegion(setting(env, "SCM_REGION"));
+}
+var PATH = [process.env.PATH, ...process.platform === "darwin" ? ["/opt/homebrew/bin", "/usr/local/bin"] : []].filter(Boolean).join(delimiter);
 var KEYCHAIN_SERVICE = "PaloSCM-MCP";
 async function readSecret(command, args) {
   try {
-    const { stdout } = await run(command, args, { timeout: 3e4 });
+    const { stdout } = await run(command, args, { timeout: 3e4, env: { ...process.env, PATH } });
     return stdout.trim();
   } catch {
     return "";
   }
 }
 async function loadCredentials(env = process.env) {
-  const tsgId = env.SCM_TSG_ID?.trim() ?? "";
-  const clientId = env.SCM_CLIENT_ID?.trim() ?? "";
-  if (!/^\d+$/.test(tsgId))
-    throw new Error("SCM_TSG_ID is missing or not a number.");
+  const clientId = setting(env, "SCM_CLIENT_ID");
   if (!clientId)
     throw new Error("SCM_CLIENT_ID is missing.");
-  let clientSecret = env.SCM_CLIENT_SECRET?.trim() ?? "";
-  const opRef = env.SCM_SECRET_OP_REF?.trim() ?? "";
+  const tsgId = setting(env, "SCM_TSG_ID") || (/@(\d+)\.iam\.panserviceaccount\.com$/.exec(clientId)?.[1] ?? "");
+  if (!/^\d+$/.test(tsgId))
+    throw new Error("SCM_CLIENT_ID must look like name@1234567890.iam.panserviceaccount.com. Otherwise set SCM_TSG_ID to the number of the tenant.");
+  let clientSecret = setting(env, "SCM_CLIENT_SECRET");
+  let opRef = setting(env, "SCM_SECRET_OP_REF");
+  if (clientSecret.startsWith("op://"))
+    [opRef, clientSecret] = [clientSecret, ""];
   if (!clientSecret && opRef) {
     if (!opRef.startsWith("op://"))
       throw new Error("SCM_SECRET_OP_REF must start with op://");
@@ -332,14 +343,12 @@ var PendingChanges = class {
     this.region = region;
   }
   async list() {
-    if (!this.region)
-      throw new Error("SCM_REGION is not set");
     const { data } = await this.client.get(VERSIONS, { limit: 1 });
     const latest = data?.[0];
     if (typeof latest?.id !== "number")
       throw new Error("SCM did not report its latest configuration version");
     if (!this.host || !await this.knows(this.host, latest).catch(() => false))
-      this.host = await this.findHost(latest, this.region);
+      this.host = await this.findHost(latest, await this.region.get());
     const answer = await this.client.get(`${PANEL_VERSIONS}/compare/version`, { from: latest.id }, this.options(this.host));
     const result = answer?.result?.["@status"] === "success" ? answer.result.result : void 0;
     if (result === "No changes found")
@@ -378,6 +387,40 @@ function parse(entry) {
   const [account, location2, operation, type, name2] = fields;
   return { account, location: location2, operation, type, name: name2, ...typeof timestamp === "string" ? { time: timestamp } : {} };
 }
+
+// dist/api/region.js
+var INSTANCES = "/subscription/v1/instances";
+var Region = class {
+  client;
+  configured;
+  detected;
+  constructor(client, configured) {
+    this.client = client;
+    this.configured = configured;
+  }
+  get() {
+    if (this.configured)
+      return Promise.resolve(this.configured);
+    this.detected ??= this.detect().catch((error) => {
+      this.detected = void 0;
+      throw new Error(`Could not detect the tenant's region (${error instanceof Error ? error.message : error}). Set SCM_REGION, e.g. to de, uk or americas.`);
+    });
+    return this.detected;
+  }
+  async detect() {
+    const instances = await this.client.get(INSTANCES, {}, { host: "sase", headers: { "Accept-Encoding": "gzip" } });
+    if (!Array.isArray(instances))
+      throw new Error("unexpected answer");
+    const regions = new Set(instances.filter(({ app_id }) => app_id === "strata_cloud_manager").map(({ region: region2 }) => region2));
+    const [region] = regions;
+    if (regions.size !== 1 || typeof region !== "string")
+      throw new Error(`${regions.size} regions found`);
+    const parsed = parseRegion(region);
+    if (!parsed)
+      throw new Error("empty region");
+    return parsed;
+  }
+};
 
 // dist/tools/config.js
 import { z as z2 } from "zod";
@@ -596,12 +639,8 @@ function affected(incident) {
 }
 function registerIncidentTools(context) {
   const { client, region } = context;
-  const headers = () => {
-    if (!region)
-      throw new Error("Set SCM_REGION to your tenant's data region (e.g. de, uk, americas). SCM returns an empty list for a wrong region.");
-    return { "X-PANW-Region": region };
-  };
-  const search = (options, page2, size) => {
+  const headers = async () => ({ "X-PANW-Region": await region.get() });
+  const search = async (options, page2, size) => {
     const rules = [];
     if (options.status !== "any")
       rules.push({ property: "status", operator: "in", values: [options.status] });
@@ -613,7 +652,7 @@ function registerIncidentTools(context) {
       rules.push({ property: "code", operator: "in", values: [options.code] });
     if (options.raised_last_days)
       rules.push({ property: "raised_time", operator: "last_n_days", values: [options.raised_last_days] });
-    return client.search("incidents", { filter: { rules }, pagination: { page_size: size, page_number: page2, order_by: [{ property: "updated_time", order: "desc" }] } }, { headers: headers() });
+    return await client.search("incidents", { filter: { rules }, pagination: { page_size: size, page_number: page2, order_by: [{ property: "updated_time", order: "desc" }] } }, { headers: await headers() });
   };
   readTool(context, "summarize_incidents", "Summarize Incidents", "Counts SCM incidents by code, severity and product, with one example title each. Start here: there can be hundreds of open incidents, mostly posture findings. Pass a code to list_incidents for the details.", filters, async (options) => {
     const first = await search(options, 1, SUMMARY_PAGE);
@@ -633,7 +672,7 @@ function registerIncidentTools(context) {
     }
     const order = (severity) => SEVERITIES.indexOf(severity);
     return {
-      region,
+      region: await region.get(),
       total: total_count,
       ...incidents.length < total_count ? { counted: incidents.length } : {},
       groups: [...groups.values()].sort((a, b) => order(a.severity) - order(b.severity) || b.count - a.count)
@@ -642,7 +681,7 @@ function registerIncidentTools(context) {
   readTool(context, "list_incidents", "List Incidents", "SCM incidents, most recently updated first, with the objects they affect. Use get_incident for the description and remediation.", { ...filters, page: z3.number().int().min(1).default(1), page_size: z3.number().int().min(1).max(100).default(20) }, async ({ page: page2, page_size, ...options }) => {
     const { header, data } = await search(options, page2, page_size);
     return {
-      region,
+      region: await region.get(),
       total: header.pagination.total_count,
       ...page2 < header.pagination.page_count ? { next_page: page2 + 1 } : {},
       items: data.map((incident) => ({
@@ -662,10 +701,10 @@ function registerIncidentTools(context) {
     };
   });
   readTool(context, "get_incident", "Get Incident", "Description, evidence, remediation and related alerts of one incident.", { incident_id: z3.string().regex(/^[A-Za-z0-9_-]+$/).describe("incident_id from list_incidents") }, async ({ incident_id }) => {
-    const body = await client.get(`/incidents/v1/details/${incident_id}`, {}, { headers: headers() });
+    const body = await client.get(`/incidents/v1/details/${incident_id}`, {}, { headers: await headers() });
     const incident = "header" in body || Array.isArray(body.data) ? body.data?.[0] : body;
     if (!incident)
-      throw new Error(`Incident ${incident_id} was not found in region "${region}".`);
+      throw new Error(`Incident ${incident_id} was not found in region "${await region.get()}".`);
     return prune(incident);
   });
 }
@@ -2140,7 +2179,7 @@ var ScmWriter = class {
 };
 
 // dist/server.js
-var VERSION = "4.0.1";
+var VERSION = "4.1.0";
 function fromEnvironment() {
   const transport = new Transport();
   return {
@@ -2149,8 +2188,9 @@ function fromEnvironment() {
     writer: new ScmWriter(transport)
   };
 }
-function createServer({ client, region, writer } = fromEnvironment()) {
+function createServer({ client, region: configured, writer } = fromEnvironment()) {
   const server = new McpServer({ name: "apius-scm", version: VERSION });
+  const region = new Region(client, configured);
   const context = { server, client, locations: new Locations(client), pending: new PendingChanges(client, region), region };
   registerSetupTools(context);
   registerConfigTools(context);
