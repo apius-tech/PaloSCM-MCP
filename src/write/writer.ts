@@ -10,8 +10,12 @@ const WRITABLE = {
   tag: "/config/objects/v1/tags",
   "security-rule": "/config/security/v1/security-rules",
   "nat-rule": "/config/network/v1/nat-rules",
+  "decryption-rule": "/config/security/v1/decryption-rules",
+  "pbf-rule": "/config/network/v1/pbf-rules",
 } as const;
 export type Resource = keyof typeof WRITABLE;
+/** SCM can't move NAT and PBF rules. */
+export type Movable = "security-rule" | "decryption-rule";
 
 export interface Placement {
   destination: "top" | "bottom" | "before" | "after";
@@ -48,9 +52,8 @@ export class ScmWriter {
     await this.send("DELETE", itemPath(resource, id));
   }
 
-  /** Security rules only: SCM has no such call for NAT rules. */
-  async moveRule(id: string, rulebase: string, placement: Placement): Promise<void> {
-    await this.send("POST", `${itemPath("security-rule", id)}:move`, { ...placement, rulebase });
+  async moveRule(resource: Movable, id: string, rulebase: string, placement: Placement): Promise<void> {
+    await this.send("POST", `${itemPath(resource, id)}:move`, { ...placement, rulebase });
   }
 
   /** The service account, whose changes a push covers. */

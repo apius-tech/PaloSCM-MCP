@@ -1,5 +1,12 @@
 # Changelog
 
+## 4.4.0
+
+- **`plan_decryption_rule`** creates, updates and deletes decryption rules, and `plan_rule_move` moves them.
+- **`plan_pbf_rule`** creates, updates and deletes policy-based forwarding rules. SCM's API can't move them.
+
+QoS rules stay read-only: SCM's API doesn't show which traffic they match, so a change could not be shown for approval or made safely.
+
 ## 4.3.1
 
 - Setup help fits how the server was installed, as an extension or as a plugin.
